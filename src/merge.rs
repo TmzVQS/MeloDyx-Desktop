@@ -1,0 +1,281 @@
+//! Fusion des données de deux appareils, sans rien perdre (mêmes règles que MeloKit/Library/Merge.swift,
+//! décrites dans docs/SYNCHRO.md), et sauvegarde `melodyx-backup`.
+
+use crate::model::*;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub fn playlists(local: &[Playlist], local_tombs: &BTreeMap<String, Millis>, remote: &[Playlist], remote_tombs: &BTreeMap<String, Millis>)
+    -> (Vec<Playlist>, BTreeMap<String, Millis>) {
+    let mut tombs = local_tombs.clone();
+    for (id, at) in remote_tombs {
+        let e = tombs.entry(id.clone()).or_insert(0);
+        *e = (*e).max(*at);
+    }
+    let mut by_id: HashMap<String, Playlist> = HashMap::new();
+    let mut order = Vec::new();
+    for p in local.iter().chain(remote) {
+        match by_id.get(&p.id) {
+            None => {
+                order.push(p.id.clone());
+                by_id.insert(p.id.clone(), p.clone());
+            }
+            Some(cur) => {
+                let m = playlist(cur, p);
+                by_id.insert(p.id.clone(), m);
+            }
+        }
+    }
+    let out = order.into_iter().filter_map(|id| {
+        let p = by_id.remove(&id)?;
+        match tombs.get(&id) {
+            Some(t) if *t >= p.updated => None,
+            _ => Some(p),
+        }
+    }).collect();
+    (out, tombs)
+}
+
+/// Deux versions de la même playlist.
+pub fn playlist(a: &Playlist, b: &Playlist) -> Playlist {
+    let (newer, older) = if a.updated >= b.updated { (a, b) } else { (b, a) };
+    let mut out = newer.clone();
+    let mut removed_at: BTreeMap<String, Millis> = BTreeMap::new();
+    for p in [a, b] {
+        for id in &p.removed {
+            let at = p.removed_at.get(id).copied().unwrap_or(p.updated);
+            let e = removed_at.entry(id.clone()).or_insert(0);
+            *e = (*e).max(at);
+        }
+    }
+    let mut entries: HashMap<String, Entry> = HashMap::new();
+    let mut added_at: HashMap<String, Millis> = HashMap::new();
+    for e in older.entries.iter().chain(&newer.entries) {
+        let merged = match entries.get(&e.id) { Some(x) => richer(x, e), None => e.clone() };
+        entries.insert(e.id.clone(), merged);
+        let a = added_at.entry(e.id.clone()).or_insert(0);
+        *a = (*a).max(e.at);
+    }
+    let keep = |id: &str| -> bool {
+        let Some(r) = removed_at.get(id) else { return true };
+        let added = added_at.get(id).copied().unwrap_or(0);
+        if added > *r { return true }
+        if added == 0 { return newer.entries.iter().any(|e| e.id == id) && !newer.removed.contains(id) }
+        false
+    };
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    for e in newer.entries.iter().chain(&older.entries) {
+        if seen.insert(e.id.clone()) && keep(&e.id) {
+            let mut x = entries.get(&e.id).cloned().unwrap_or_else(|| e.clone());
+            x.at = added_at.get(&e.id).copied().unwrap_or(x.at);
+            merged.push(x);
+        }
+    }
+    let kept: HashSet<String> = merged.iter().map(|e| e.id.clone()).collect();
+    out.entries = merged;
+    out.removed = removed_at.keys().filter(|k| !kept.contains(*k)).cloned().collect();
+    out.removed_at = removed_at.into_iter().filter(|(k, _)| !kept.contains(k)).collect();
+    let mut seen_removed = HashSet::new();
+    out.removed_entries = newer.removed_entries.iter().chain(&older.removed_entries)
+        .filter(|e| out.removed.contains(&e.id) && seen_removed.insert(e.id.clone())).cloned().collect();
+    out.last_sync = a.last_sync.max(b.last_sync);
+    out.cover_version = a.cover_version.max(b.cover_version);
+    out.updated = a.updated.max(b.updated);
+    out.deleted_at = newer.deleted_at;
+    out
+}
+
+fn richer(a: &Entry, b: &Entry) -> Entry {
+    let mut x = a.clone();
+    if x.title.is_empty() { x.title = b.title.clone() }
+    if x.artist.is_empty() { x.artist = b.artist.clone() }
+    if x.dur == 0 { x.dur = b.dur }
+    if x.thumb.is_empty() { x.thumb = b.thumb.clone() }
+    x
+}
+
+pub fn listens(a: &[Listen], b: &[Listen]) -> Vec<Listen> {
+    let mut seen = HashSet::new();
+    let mut out: Vec<Listen> = a.iter().chain(b).filter(|l| l.at > 0 && !l.id.is_empty() && seen.insert((l.at, l.id.clone()))).cloned().collect();
+    out.sort_by_key(|l| l.at);
+    out
+}
+
+pub fn history(local: &[PlayStat], local_listens: &[Listen], remote: &[PlayStat], remote_listens: &[Listen]) -> (Vec<PlayStat>, Vec<Listen>) {
+    let all = listens(local_listens, remote_listens);
+    let local_keys: HashSet<(Millis, &str)> = local_listens.iter().map(|l| (l.at, l.id.as_str())).collect();
+    let mut remote_only: HashMap<&str, i64> = HashMap::new();
+    for l in remote_listens {
+        if !local_keys.contains(&(l.at, l.id.as_str())) { *remote_only.entry(&l.id).or_default() += 1 }
+    }
+    let mut by_id: HashMap<String, PlayStat> = local.iter().map(|s| (s.id.clone(), s.clone())).collect();
+    for s in remote {
+        match by_id.get_mut(&s.id) {
+            Some(cur) => {
+                cur.n = (cur.n + remote_only.get(s.id.as_str()).copied().unwrap_or(0)).max(s.n);
+                cur.first = [cur.first, s.first].into_iter().filter(|x| *x > 0).min().unwrap_or(0);
+                cur.last = cur.last.max(s.last);
+                if cur.thumb.is_empty() { cur.thumb = s.thumb.clone() }
+            }
+            None => { by_id.insert(s.id.clone(), s.clone()); }
+        }
+    }
+    let mut counted: HashMap<&str, (i64, Millis, Millis, &Listen)> = HashMap::new();
+    for l in &all {
+        let e = counted.entry(&l.id).or_insert((0, l.at, l.at, l));
+        e.0 += 1;
+        e.1 = e.1.min(l.at);
+        e.2 = e.2.max(l.at);
+        e.3 = l;
+    }
+    for (id, (n, first, last, l)) in counted {
+        match by_id.get_mut(id) {
+            Some(s) => {
+                s.n = s.n.max(n);
+                s.first = if s.first > 0 { s.first.min(first) } else { first };
+                s.last = s.last.max(last);
+            }
+            None => {
+                by_id.insert(id.to_string(), PlayStat { id: id.to_string(), title: l.title.clone(), artist: l.artist.clone(), dur: l.dur, thumb: String::new(), n, first, last });
+            }
+        }
+    }
+    let mut stats: Vec<PlayStat> = by_id.into_values().collect();
+    stats.sort_by_key(|s| -s.last);
+    (stats, all)
+}
+
+pub fn edits(a: &BTreeMap<String, TrackEdit>, b: &BTreeMap<String, TrackEdit>) -> BTreeMap<String, TrackEdit> {
+    let mut out = a.clone();
+    for (k, e) in b {
+        if out.get(k).is_some_and(|cur| cur.at >= e.at) { continue }
+        out.insert(k.clone(), e.clone());
+    }
+    out
+}
+
+/// Contenu d'une sauvegarde `melodyx-backup` (version 1).
+#[derive(Clone, Debug, Default)]
+pub struct Backup {
+    pub created: Millis,
+    pub device: Option<DeviceInfo>,
+    pub prefs: Value,
+    pub playlists: Vec<Playlist>,
+    pub tombstones: BTreeMap<String, Millis>,
+    pub stats: Vec<PlayStat>,
+    pub listens: Vec<Listen>,
+    pub edits: BTreeMap<String, TrackEdit>,
+    pub downloads: Vec<(String, String)>,
+    pub playlist_covers: BTreeMap<String, String>,
+    pub track_covers: BTreeMap<String, String>,
+}
+
+impl Backup {
+    pub fn to_json(&self) -> Value {
+        let mut o = json!({
+            "format": "melodyx-backup", "version": 1, "created": self.created,
+            "prefs": if self.prefs.is_null() { json!({}) } else { self.prefs.clone() },
+            "playlists": self.playlists, "history": self.stats,
+            "listens": self.listens.iter().map(Listen::to_json).collect::<Vec<_>>(),
+            "edits": self.edits,
+            "downloads": self.downloads.iter().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>(),
+            "playlistCovers": self.playlist_covers, "trackCovers": self.track_covers,
+        });
+        if let Some(d) = &self.device { o["device"] = json!(d) }
+        if !self.tombstones.is_empty() { o["tombstones"] = json!(self.tombstones) }
+        o
+    }
+
+    pub fn parse(text: &[u8]) -> anyhow::Result<Backup> {
+        let v: Value = serde_json::from_slice(text)?;
+        anyhow::ensure!(v["format"].as_str() == Some("melodyx-backup"), "Ce fichier n'est pas une sauvegarde MeloDyx.");
+        let list = |k: &str| v[k].as_array().cloned().unwrap_or_default();
+        Ok(Backup {
+            created: v["created"].as_i64().unwrap_or(0),
+            device: serde_json::from_value(v["device"].clone()).ok(),
+            prefs: v["prefs"].clone(),
+            playlists: list("playlists").into_iter().filter_map(|p| serde_json::from_value(p).ok()).collect(),
+            tombstones: serde_json::from_value(v["tombstones"].clone()).unwrap_or_default(),
+            stats: list("history").into_iter().filter_map(|p| serde_json::from_value::<PlayStat>(p).ok()).filter(|s| !s.id.is_empty()).collect(),
+            listens: list("listens").iter().filter_map(Listen::from_json).collect(),
+            edits: serde_json::from_value(v["edits"].clone()).unwrap_or_default(),
+            downloads: list("downloads").iter().filter_map(|d| Some((d["id"].as_str()?.to_string(), d["name"].as_str()?.to_string()))).filter(|d| !d.0.is_empty()).collect(),
+            playlist_covers: serde_json::from_value(v["playlistCovers"].clone()).unwrap_or_default(),
+            track_covers: serde_json::from_value(v["trackCovers"].clone()).unwrap_or_default(),
+        })
+    }
+
+    /// Deux sauvegardes réunies (iPhone + Android, ordinateur + téléphone…).
+    pub fn merged(a: &Backup, b: &Backup) -> Backup {
+        let (pl, tombs) = playlists(&a.playlists, &a.tombstones, &b.playlists, &b.tombstones);
+        let (stats, listens) = history(&a.stats, &a.listens, &b.stats, &b.listens);
+        let mut names: HashSet<String> = a.downloads.iter().map(|d| d.1.clone()).collect();
+        let mut downloads = a.downloads.clone();
+        downloads.extend(b.downloads.iter().filter(|d| names.insert(d.1.clone())).cloned());
+        let mut pc = b.playlist_covers.clone();
+        pc.extend(a.playlist_covers.clone());
+        let mut tc = b.track_covers.clone();
+        tc.extend(a.track_covers.clone());
+        Backup {
+            created: a.created.max(b.created), device: a.device.clone(), prefs: a.prefs.clone(), playlists: pl, tombstones: tombs,
+            stats, listens, edits: edits(&a.edits, &b.edits), downloads, playlist_covers: pc, track_covers: tc,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn e(id: &str, at: Millis) -> Entry { Entry { id: id.into(), title: id.into(), artist: "A".into(), at, ..Default::default() } }
+
+    #[test]
+    fn same_rules_as_swift() {
+        let mut a = Playlist { id: "p".into(), name: "Rock".into(), entries: vec![e("1", 10), e("2", 20)], updated: 20, ..Default::default() };
+        let mut b = a.clone();
+        a.entries.push(e("3", 30)); a.updated = 30;
+        b.entries.push(e("4", 40)); b.updated = 40;
+        assert_eq!(playlist(&a, &b).entries.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["1", "2", "4", "3"]);
+
+        let base = Playlist { id: "p".into(), name: "R".into(), entries: vec![e("1", 10)], updated: 10, ..Default::default() };
+        let mut rm = base.clone();
+        rm.entries.clear(); rm.removed.insert("1".into()); rm.removed_at.insert("1".into(), 50); rm.updated = 50;
+        let mut re = base.clone();
+        re.entries = vec![e("1", 60)]; re.updated = 60;
+        assert_eq!(playlist(&rm, &re).entries.len(), 1);
+        assert_eq!(playlist(&rm, &base).entries.len(), 0);
+    }
+
+    #[test]
+    fn listens_counted_once() {
+        let l = |at| Listen { at, id: "x".into(), title: "T".into(), artist: "A".into(), dur: 200 };
+        let s = |n, last| PlayStat { id: "x".into(), n, first: 100, last, ..Default::default() };
+        let (stats, all) = history(&[s(2, 200)], &[l(100), l(200)], &[s(2, 300)], &[l(100), l(300)]);
+        assert_eq!(all.len(), 3);
+        assert_eq!(stats[0].n, 3);
+    }
+
+    #[test]
+    fn reads_android_backup() {
+        let android = r#"{"format":"melodyx-backup","version":1,"created":1765000000000,"prefs":{"format":"OPUS"},
+         "playlists":[{"id":"favorites","name":"Favoris","source":"","updated":5,"removed":[],"folder":"","autoSync":false,
+           "autoDownload":false,"lastSync":0,"deletedAt":0,"removedEntries":[],"entries":[{"id":"abc","title":"T","artist":"A","dur":200,"thumb":""}]},
+          {"id":"u1","name":"Rock","source":"","updated":6,"removed":["zzz"],"folder":"Dossier","smart":{"artist":"","album":"","title":"",
+           "fav":true,"minPlays":2,"addedDays":0,"notPlayedDays":0,"yearFrom":0,"yearTo":0,"format":"","sort":"MOST_PLAYED","limit":10},
+           "autoSync":false,"autoDownload":false,"lastSync":0,"deletedAt":0,"removedEntries":[],"entries":[]}],
+         "history":[{"id":"abc","title":"T","artist":"A","dur":200,"thumb":"","n":3,"first":1,"last":9}],
+         "listens":[[1765000000000,"abc","T","A",200]],
+         "edits":{"A - T.opus":{"title":"Titre corrigé","year":1999}},
+         "downloads":[{"id":"abc","name":"A - T.opus"}],"playlistCovers":{},"trackCovers":{}}"#;
+        let b = Backup::parse(android.as_bytes()).unwrap();
+        assert_eq!(b.playlists.len(), 2);
+        assert_eq!(b.playlists[1].smart.as_ref().unwrap().sort, "MOST_PLAYED");
+        assert!(b.playlists[1].smart.as_ref().unwrap().favorites_only);
+        assert_eq!(b.stats[0].n, 3);
+        assert_eq!(b.edits["A - T.opus"].year, Some(1999));
+        let again = Backup::parse(serde_json::to_string(&b.to_json()).unwrap().as_bytes()).unwrap();
+        assert_eq!(again.playlists, b.playlists);
+        assert_eq!(again.listens, b.listens);
+    }
+}
