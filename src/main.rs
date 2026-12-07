@@ -1,3 +1,13 @@
-fn main() {
-    println!("Hello, world!");
+//! MeloDyx pour ordinateur : YouTube Music sans pub, bibliothèque hors ligne, synchronisation avec le téléphone.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+fn main() -> eframe::Result {
+    let core = melodyx::core::Core::open();
+    core.start();
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default().with_title("MéloDyx").with_inner_size([1240.0, 820.0]).with_min_inner_size([820.0, 560.0])
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).unwrap_or_default()),
+        ..Default::default()
+    };
+    eframe::run_native("MéloDyx", options, Box::new(move |cc| Ok(Box::new(melodyx::ui::App::new(cc, core)))))
 }

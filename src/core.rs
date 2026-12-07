@@ -1,0 +1,439 @@
+//! État partagé de l'appli (fenêtre + fils en arrière-plan) : bibliothèque, réglages, téléchargements,
+//! synchronisation avec les autres appareils (serveur, Bonjour, synchronisation régulière).
+
+use crate::downloads::{Downloads, Format};
+use crate::library::Library;
+use crate::merge::Backup;
+use crate::model::*;
+use crate::sync::{self, Peer, SyncHost};
+use crate::tools::Tools;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub device_id: String,
+    pub device_name: String,
+    pub music_dir: Option<PathBuf>,
+    pub format: Format,
+    pub parallel: usize,
+    pub crossfade: f32,
+    pub normalize: bool,
+    pub autoplay: bool,
+    pub lyrics: bool,
+    pub eq_on: bool,
+    pub eq_preset: String,
+    pub eq_custom: [f32; 10],
+    pub bass: f32,
+    pub speed: f32,
+    pub theme: String,
+    pub sync_enabled: bool,
+    /// internet, wifi, both
+    pub source: String,
+    /// playlists, all, none
+    pub scope: String,
+    pub port: u16,
+    pub peers: Vec<Peer>,
+    pub auto_backup: bool,
+    pub last_backup: i64,
+    /// Dépose aussi la sauvegarde du jour dans DomoTech (même ordinateur), pour ses statistiques.
+    pub domotech: bool,
+    pub start_tab: String,
+    pub pins: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            device_id: new_id(), device_name: crate::core::computer_name(), music_dir: None, format: Format::M4A, parallel: 3,
+            crossfade: 0.0, normalize: true, autoplay: true, lyrics: true, eq_on: false, eq_preset: "FLAT".into(), eq_custom: [0.0; 10],
+            bass: 0.0, speed: 1.0, theme: "system".into(), sync_enabled: true, source: "both".into(), scope: "all".into(), port: 47410,
+            peers: vec![], auto_backup: true, last_backup: 0, domotech: true, start_tab: "songs".into(), pins: vec![],
+        }
+    }
+}
+
+pub fn computer_name() -> String {
+    let h = gethostname::gethostname().to_string_lossy().split('.').next().unwrap_or("").to_string();
+    if h.is_empty() { "Ordinateur".into() } else { h }
+}
+
+pub fn platform() -> &'static str {
+    if cfg!(target_os = "macos") { "macOS" } else if cfg!(windows) { "Windows" } else { "Linux" }
+}
+
+pub fn eq_gains(preset: &str, custom: &[f32; 10]) -> [f32; 10] {
+    match preset {
+        "BASS" => [6., 5., 4., 2., 0., 0., 0., 0., 0., 0.],
+        "VOCAL" => [-2., -2., -1., 1., 3., 4., 3., 1., 0., -1.],
+        "ROCK" => [4., 3., 2., 0., -1., -1., 1., 2., 3., 3.],
+        "ELECTRO" => [5., 4., 1., 0., -2., 0., 1., 2., 4., 5.],
+        "POP" => [-1., 0., 2., 3., 4., 3., 1., 0., -1., -1.],
+        "JAZZ" => [3., 2., 1., 2., -1., -1., 0., 1., 2., 3.],
+        "CLASSICAL" => [4., 3., 2., 1., 0., 0., 0., 1., 2., 3.],
+        "CUSTOM" => *custom,
+        _ => [0.0; 10],
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PeerState { Idle, Syncing(String), Ok(i64), Failed(String) }
+
+pub struct Core {
+    pub data_dir: PathBuf,
+    pub lib: Mutex<Library>,
+    pub settings: Mutex<Settings>,
+    pub downloads: Arc<Downloads>,
+    pub tools: Tools,
+    pub tools_status: Mutex<String>,
+    pub pairing_key: Mutex<Option<Vec<u8>>>,
+    pub peer_states: Mutex<std::collections::HashMap<String, PeerState>>,
+    pub log: Mutex<Vec<String>>,
+    pub toast: Mutex<Option<(String, std::time::Instant)>>,
+    pub port: Mutex<u16>,
+    pub ctx: Mutex<Option<eframe::egui::Context>>,
+    pub syncing: Mutex<bool>,
+    settings_path: PathBuf,
+}
+
+impl Core {
+    pub fn open() -> Arc<Core> {
+        let dirs = directories::ProjectDirs::from("io.github", "tmzvqs", "MeloDyx");
+        let data_dir = dirs.as_ref().map(|d| d.data_dir().to_path_buf()).unwrap_or_else(|| PathBuf::from(".melodyx"));
+        let _ = std::fs::create_dir_all(&data_dir);
+        let settings_path = data_dir.join("reglages.json");
+        let mut settings: Settings = std::fs::read(&settings_path).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
+        let music = settings.music_dir.clone().unwrap_or_else(default_music_dir);
+        settings.music_dir = Some(music.clone());
+        let lib = Library::open(data_dir.join("donnees"), music);
+        let core = Arc::new(Core {
+            tools: Tools::new(data_dir.join("outils")), lib: Mutex::new(lib), settings: Mutex::new(settings), downloads: Downloads::new(),
+            tools_status: Mutex::new(String::new()), pairing_key: Mutex::new(None), peer_states: Mutex::new(Default::default()),
+            log: Mutex::new(vec![]), toast: Mutex::new(None), port: Mutex::new(0), ctx: Mutex::new(None), syncing: Mutex::new(false),
+            data_dir, settings_path,
+        });
+        core.save_settings();
+        core
+    }
+
+    pub fn save_settings(&self) {
+        let s = self.settings.lock().unwrap().clone();
+        if let Ok(d) = serde_json::to_vec_pretty(&s) { let _ = std::fs::write(&self.settings_path, d); }
+    }
+
+    pub fn say(&self, text: impl Into<String>) {
+        *self.toast.lock().unwrap() = Some((text.into(), std::time::Instant::now()));
+        self.repaint();
+    }
+
+    pub fn repaint(&self) {
+        if let Some(c) = self.ctx.lock().unwrap().as_ref() { c.request_repaint() }
+    }
+
+    pub fn note(&self, line: String) {
+        let t = chrono::Local::now().format("%d/%m %H:%M");
+        let mut l = self.log.lock().unwrap();
+        l.insert(0, format!("{t}  {line}"));
+        l.truncate(100);
+    }
+
+    pub fn me(&self) -> DeviceInfo {
+        let s = self.settings.lock().unwrap();
+        DeviceInfo { id: s.device_id.clone(), name: s.device_name.clone(), platform: platform().into() }
+    }
+
+    // ───────────── Démarrage des services ─────────────
+
+    pub fn start(self: &Arc<Core>) {
+        // Outils de téléchargement (et mise à jour quotidienne de yt-dlp)
+        let c = self.clone();
+        std::thread::spawn(move || {
+            let r = c.tools.ensure(&|m| { *c.tools_status.lock().unwrap() = m; c.repaint() });
+            *c.tools_status.lock().unwrap() = match r { Ok(()) => String::new(), Err(e) => format!("Outils de téléchargement : {e}") };
+            c.repaint();
+        });
+        // Fichiers déposés à la main dans le dossier de musique
+        let c = self.clone();
+        std::thread::spawn(move || loop {
+            let n = c.lib.lock().unwrap().scan();
+            if n > 0 { c.say(format!("{n} morceau(x) ajouté(s) depuis le dossier")) }
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        // Téléchargements
+        let c = self.clone();
+        std::thread::spawn(move || loop {
+            let parallel = c.settings.lock().unwrap().parallel.clamp(1, 6);
+            if c.tools.ready() && let Some(song) = c.downloads.take_next(parallel) {
+                let c2 = c.clone();
+                std::thread::spawn(move || {
+                    let (format, music) = { let s = c2.settings.lock().unwrap(); (s.format, s.music_dir.clone().unwrap_or_else(default_music_dir)) };
+                    let work = c2.data_dir.join("telechargements");
+                    let r = c2.downloads.run(&c2.tools, &song, format, &music, &work);
+                    match r {
+                        Ok(t) => { c2.lib.lock().unwrap().add_track(t); c2.downloads.finished(&song.id, Ok(())) }
+                        Err(e) => c2.downloads.finished(&song.id, Err(e)),
+                    }
+                    c2.repaint();
+                });
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(700));
+        });
+        // Serveur de synchronisation + Bonjour
+        let host: Arc<dyn SyncHost> = Arc::new(HostRef(self.clone()));
+        let wanted_port = self.settings.lock().unwrap().port;
+        match sync::start_server(host, wanted_port) {
+            Ok(srv) => {
+                *self.port.lock().unwrap() = srv.port;
+                std::mem::forget(srv);
+                self.advertise();
+            }
+            Err(e) => self.note(format!("Serveur de synchronisation : {e}")),
+        }
+        // Synchronisation régulière (toutes les 5 minutes) et sauvegarde du jour
+        let c = self.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(20));
+            c.sync_all();
+            c.auto_backup_if_due();
+            std::thread::sleep(Duration::from_secs(280));
+        });
+    }
+
+    fn advertise(self: &Arc<Core>) {
+        let Ok(mdns) = mdns_sd::ServiceDaemon::new() else { return };
+        let me = self.me();
+        let port = *self.port.lock().unwrap();
+        let host = format!("{}.local.", gethostname::gethostname().to_string_lossy().replace(".local", ""));
+        let ip = local_ip_address::local_ip().map(|i| i.to_string()).unwrap_or_default();
+        let props = [("id", me.id.as_str()), ("pf", me.platform.as_str()), ("v", "1")];
+        if let Ok(info) = mdns_sd::ServiceInfo::new(sync::SERVICE, &me.name, &host, ip.as_str(), port, &props[..]) {
+            let _ = mdns.register(info.enable_addr_auto());
+        }
+        // Recherche des appareils jumelés (leur adresse peut changer)
+        if let Ok(rx) = mdns.browse(sync::SERVICE) {
+            let c = self.clone();
+            std::thread::spawn(move || {
+                while let Ok(ev) = rx.recv() {
+                    if let mdns_sd::ServiceEvent::ServiceResolved(info) = ev {
+                        let Some(id) = info.get_property_val_str("id").map(String::from) else { continue };
+                        let ip = info.get_addresses_v4().iter().next().map(|a| a.to_string());
+                        let mut changed = false;
+                        {
+                            let mut s = c.settings.lock().unwrap();
+                            if let Some(p) = s.peers.iter_mut().find(|p| p.id == id) && (p.ip != ip || p.port != Some(info.get_port())) {
+                                p.ip = ip; p.port = Some(info.get_port()); changed = true;
+                            }
+                        }
+                        if changed { c.save_settings(); let c2 = c.clone(); std::thread::spawn(move || c2.sync_all()); }
+                    }
+                }
+            });
+        }
+        std::mem::forget(mdns);
+    }
+
+    // ───────────── Jumelage et synchronisation ─────────────
+
+    pub fn begin_pairing(&self) -> Option<String> {
+        let key = sync::new_key();
+        let ip = local_ip_address::local_ip().ok()?.to_string();
+        let port = *self.port.lock().unwrap();
+        if port == 0 { return None }
+        let link = Peer::pairing_link(&self.me(), &format!("{}.local", computer_name()), &ip, port, &key);
+        *self.pairing_key.lock().unwrap() = Some(key);
+        Some(link)
+    }
+
+    pub fn end_pairing(&self) { *self.pairing_key.lock().unwrap() = None }
+
+    pub fn pair_with_link(self: &Arc<Core>, link: &str) -> Result<Peer, String> {
+        let p = Peer::from_link(link).ok_or("Ce n'est pas un lien de jumelage MeloDyx.")?;
+        let host = HostRef(self.clone());
+        let paired = sync::pair(&host, &p).map_err(|e| e.to_string())?;
+        let c = self.clone();
+        let pp = paired.clone();
+        std::thread::spawn(move || c.sync_with(&pp));
+        Ok(paired)
+    }
+
+    pub fn forget_peer(&self, id: &str) {
+        self.settings.lock().unwrap().peers.retain(|p| p.id != id);
+        self.save_settings();
+    }
+
+    pub fn sync_all(self: &Arc<Core>) {
+        if !self.settings.lock().unwrap().sync_enabled { return }
+        {
+            let mut s = self.syncing.lock().unwrap();
+            if *s { return }
+            *s = true;
+        }
+        let peers = self.settings.lock().unwrap().peers.clone();
+        for p in peers { self.sync_with(&p) }
+        *self.syncing.lock().unwrap() = false;
+    }
+
+    pub fn sync_with(self: &Arc<Core>, p: &Peer) {
+        self.peer_states.lock().unwrap().insert(p.id.clone(), PeerState::Syncing("Connexion…".into()));
+        self.repaint();
+        let host = HostRef(self.clone());
+        let c = self.clone();
+        let id = p.id.clone();
+        let progress = move |m: String| { c.peer_states.lock().unwrap().insert(id.clone(), PeerState::Syncing(m)); c.repaint(); };
+        let r = sync::sync(&host, p, &["m4a", "mp4", "aac", "mp3", "opus", "ogg", "webm", "flac", "wav"], &progress);
+        let state = match r {
+            Ok(rep) => {
+                if rep.received > 0 { self.say(format!("{} morceau(x) reçu(s) de {}", rep.received, p.name)) }
+                let mut s = self.settings.lock().unwrap();
+                if let Some(x) = s.peers.iter_mut().find(|x| x.id == p.id) { x.last_sync = Some(now_ms()) }
+                drop(s);
+                self.save_settings();
+                // Ce qui manque encore dans les playlists à télécharger : par internet si c'est permis
+                if self.settings.lock().unwrap().source != "wifi" { self.download_missing_from_playlists(); }
+                PeerState::Ok(now_ms())
+            }
+            Err(e) => PeerState::Failed(e.to_string()),
+        };
+        self.peer_states.lock().unwrap().insert(p.id.clone(), state);
+        self.repaint();
+    }
+
+    pub fn download_missing_from_playlists(&self) -> usize {
+        let (songs, have) = {
+            let lib = self.lib.lock().unwrap();
+            let have = lib.ids();
+            let mut seen = HashSet::new();
+            let songs: Vec<Song> = lib.playlists.iter().filter(|p| p.auto_download && !p.is_smart())
+                .flat_map(|p| p.entries.iter()).filter(|e| !have.contains(&e.id) && !e.is_local() && seen.insert(e.id.clone()))
+                .map(|e| e.song()).collect();
+            (songs, have)
+        };
+        self.downloads.enqueue(songs, None, &have)
+    }
+
+    pub fn enqueue(&self, songs: Vec<Song>) -> usize {
+        let have = self.lib.lock().unwrap().ids();
+        let n = self.downloads.enqueue(songs, None, &have);
+        self.repaint();
+        n
+    }
+
+    // ───────────── Sauvegardes ─────────────
+
+    pub fn backup_dir(&self) -> PathBuf {
+        let d = self.data_dir.join("Sauvegardes");
+        let _ = std::fs::create_dir_all(&d);
+        d
+    }
+
+    pub fn export(&self) -> Backup {
+        let me = self.me();
+        self.lib.lock().unwrap().export(Some(me), serde_json::json!({"format": format!("{:?}", self.settings.lock().unwrap().format)}))
+    }
+
+    /// Sauvegarde du jour (les 7 dernières gardées), et copie pour DomoTech sur ce même ordinateur.
+    pub fn auto_backup_if_due(&self) {
+        let (on, last, domotech) = { let s = self.settings.lock().unwrap(); (s.auto_backup, s.last_backup, s.domotech) };
+        if !on || now_ms() - last < 6 * 3_600_000 { return }
+        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let name = format!("MeloDyx-Ordinateur-{date}.json");
+        let Ok(data) = serde_json::to_vec(&self.export().to_json()) else { return };
+        let dir = self.backup_dir();
+        let _ = std::fs::write(dir.join(&name), &data);
+        let mut old: Vec<PathBuf> = std::fs::read_dir(&dir).map(|r| r.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect()).unwrap_or_default();
+        old.sort();
+        while old.len() > 7 { let _ = std::fs::remove_file(old.remove(0)); }
+        if domotech && let Some(inbox) = domotech_inbox() {
+            let _ = std::fs::write(inbox.join(&name), &data);
+        }
+        self.settings.lock().unwrap().last_backup = now_ms();
+        self.save_settings();
+    }
+}
+
+/// Dossier « À ranger » de DomoTech sur cet ordinateur (s'il est installé).
+pub fn domotech_inbox() -> Option<PathBuf> {
+    let home = directories::UserDirs::new()?.home_dir().to_path_buf();
+    let root = home.join("Entrepôt MacDroid");
+    root.is_dir().then(|| { let d = root.join("À ranger"); let _ = std::fs::create_dir_all(&d); d })
+}
+
+pub fn default_music_dir() -> PathBuf {
+    directories::UserDirs::new().and_then(|d| d.audio_dir().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| directories::UserDirs::new().map(|d| d.home_dir().join("Music")).unwrap_or_else(|| PathBuf::from(".")))
+        .join("MeloDyx")
+}
+
+/// Ce que la synchronisation demande à l'appli.
+pub struct HostRef(pub Arc<Core>);
+
+impl SyncHost for HostRef {
+    fn me(&self) -> DeviceInfo { self.0.me() }
+    fn peers(&self) -> Vec<Peer> { self.0.settings.lock().unwrap().peers.clone() }
+    fn pairing_key(&self) -> Option<Vec<u8>> { self.0.pairing_key.lock().unwrap().clone() }
+    fn did_pair(&self, mut peer: Peer) {
+        {
+            let mut s = self.0.settings.lock().unwrap();
+            if let Some(old) = s.peers.iter().find(|p| p.id == peer.id) {
+                peer.last_sync = old.last_sync;
+                if peer.ip.is_none() { peer.ip = old.ip.clone(); peer.port = old.port; }
+            }
+            s.peers.retain(|p| p.id != peer.id);
+            s.peers.push(peer.clone());
+        }
+        *self.0.pairing_key.lock().unwrap() = None;
+        self.0.save_settings();
+        self.0.say(format!("Jumelé avec {}", peer.name));
+    }
+    fn export(&self) -> Backup { self.0.export() }
+    fn apply(&self, merged: Backup) { self.0.lib.lock().unwrap().apply(&merged); self.0.repaint() }
+    fn manifest(&self) -> Vec<TrackInfo> { self.0.lib.lock().unwrap().tracks.iter().map(TrackInfo::of).collect() }
+    fn file(&self, id: &str, accept: &[String]) -> Option<PathBuf> {
+        let (path, ext) = {
+            let lib = self.0.lib.lock().unwrap();
+            let t = lib.track(id)?;
+            (lib.path_of(t), t.ext())
+        };
+        if accept.is_empty() || accept.iter().any(|a| a == &ext) { return Some(path) }
+        // L'autre ne lit pas ce format (iPhone et Opus) : conversion en M4A, gardée en cache
+        if accept.iter().any(|a| a == "m4a") {
+            let cache = self.0.data_dir.join("conversions");
+            let _ = std::fs::create_dir_all(&cache);
+            let out = cache.join(format!("{}.m4a", path.file_stem()?.to_string_lossy()));
+            if out.exists() || self.0.tools.convert_to_m4a(&path, &out) { return Some(out) }
+        }
+        None
+    }
+    fn wanted(&self, theirs: &[TrackInfo]) -> Vec<TrackInfo> {
+        let (scope, source) = { let s = self.0.settings.lock().unwrap(); (s.scope.clone(), s.source.clone()) };
+        if source == "internet" { return vec![] }
+        let lib = self.0.lib.lock().unwrap();
+        sync::wanted(&scope, &lib.ids(), theirs, &lib.playlists, |_| true)
+    }
+    fn receive(&self, info: &TrackInfo, file: &std::path::Path) -> bool {
+        let mut lib = self.0.lib.lock().unwrap();
+        if lib.has(&info.id) { return true }
+        let mut name = info.name.clone();
+        if lib.music_dir.join(&name).exists() {
+            let stem = std::path::Path::new(&info.name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            name = format!("{stem} ({}).{}", &info.id.chars().take(6).collect::<String>(), info.ext);
+        }
+        let dest = lib.music_dir.join(&name);
+        if std::fs::copy(file, &dest).is_err() { return false }
+        let size = std::fs::metadata(&dest).map(|m| m.len() as i64).unwrap_or(info.size);
+        let mut t = info.local_track(&name, size);
+        if let Some(l) = self.0.tools.loudness(&dest) { t.gain_db = Some((-14.0 - l).clamp(-12.0, 9.0)) }
+        lib.add_track(t);
+        drop(lib);
+        self.0.downloads.cancel(&info.id);
+        self.0.repaint();
+        true
+    }
+    fn fetch_for_peer(&self, songs: Vec<Song>) { self.0.enqueue(songs); }
+    fn log(&self, line: String) { self.0.note(line) }
+}

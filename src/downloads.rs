@@ -1,0 +1,163 @@
+//! File de téléchargements par yt-dlp, avec les mêmes réglages que MeloDyx Android :
+//! son d'origine (Opus ou M4A) ou MP3, titre, artiste, année et pochette carrée intégrés.
+
+use crate::model::*;
+use crate::tools::Tools;
+use std::collections::VecDeque;
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum JobState { Waiting, Running(f32), Finishing, Failed(String) }
+
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub song: Song,
+    pub state: JobState,
+    pub playlist: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Format { M4A, OPUS, MP3 }
+
+impl Format {
+    pub fn ext(self) -> &'static str { match self { Format::M4A => "m4a", Format::OPUS => "opus", Format::MP3 => "mp3" } }
+    pub fn label(self) -> &'static str { match self { Format::M4A => "M4A (lu partout, iPhone compris)", Format::OPUS => "Opus", Format::MP3 => "MP3" } }
+    fn selector(self) -> &'static str {
+        match self { Format::M4A => "bestaudio[ext=m4a]/bestaudio", Format::OPUS => "bestaudio[acodec=opus]/bestaudio", Format::MP3 => "bestaudio/best" }
+    }
+}
+
+pub struct Downloads {
+    pub jobs: Mutex<VecDeque<Job>>,
+    pub running: Mutex<usize>,
+    pub paused: Mutex<bool>,
+    pub status: Mutex<String>,
+}
+
+impl Downloads {
+    pub fn new() -> Arc<Downloads> {
+        Arc::new(Downloads { jobs: Mutex::new(VecDeque::new()), running: Mutex::new(0), paused: Mutex::new(false), status: Mutex::new(String::new()) })
+    }
+
+    pub fn enqueue(&self, songs: Vec<Song>, playlist: Option<String>, have: &std::collections::HashSet<String>) -> usize {
+        let mut q = self.jobs.lock().unwrap();
+        let mut n = 0;
+        for s in songs {
+            if s.youtube_id().is_none() || have.contains(&s.id) || q.iter().any(|j| j.song.id == s.id) { continue }
+            q.push_back(Job { song: s, state: JobState::Waiting, playlist: playlist.clone() });
+            n += 1;
+        }
+        n
+    }
+
+    pub fn is_queued(&self, id: &str) -> bool { self.jobs.lock().unwrap().iter().any(|j| j.song.id == id) }
+    pub fn snapshot(&self) -> Vec<Job> { self.jobs.lock().unwrap().iter().cloned().collect() }
+    pub fn cancel(&self, id: &str) { self.jobs.lock().unwrap().retain(|j| j.song.id != id || matches!(j.state, JobState::Running(_) | JobState::Finishing)) }
+    pub fn retry_failed(&self) { for j in self.jobs.lock().unwrap().iter_mut() { if matches!(j.state, JobState::Failed(_)) { j.state = JobState::Waiting } } }
+    pub fn clear(&self) { self.jobs.lock().unwrap().retain(|j| matches!(j.state, JobState::Running(_) | JobState::Finishing)) }
+
+    fn set(&self, id: &str, st: JobState) {
+        if let Some(j) = self.jobs.lock().unwrap().iter_mut().find(|j| j.song.id == id) { j.state = st }
+    }
+
+    /// Prend le prochain morceau en attente (None s'il n'y en a pas, ou en pause).
+    pub fn take_next(&self, parallel: usize) -> Option<Song> {
+        if *self.paused.lock().unwrap() { return None }
+        let mut r = self.running.lock().unwrap();
+        if *r >= parallel { return None }
+        let mut q = self.jobs.lock().unwrap();
+        let j = q.iter_mut().find(|j| j.state == JobState::Waiting)?;
+        j.state = JobState::Running(0.0);
+        *r += 1;
+        Some(j.song.clone())
+    }
+
+    pub fn finished(&self, id: &str, result: Result<(), String>) {
+        *self.running.lock().unwrap() -= 1;
+        match result {
+            Ok(()) => self.jobs.lock().unwrap().retain(|j| j.song.id != id),
+            Err(e) => self.set(id, JobState::Failed(e)),
+        }
+    }
+
+    /// Télécharge un morceau dans `music_dir`. Renvoie la fiche du fichier créé.
+    pub fn run(&self, tools: &Tools, song: &Song, format: Format, music_dir: &Path, work_root: &Path) -> Result<LocalTrack, String> {
+        let id = song.youtube_id().ok_or("pas de lien YouTube")?.to_string();
+        let work = work_root.join(&id);
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(tools.ytdlp());
+        cmd.arg(format!("https://music.youtube.com/watch?v={id}"))
+            .args(["--no-playlist", "--newline", "--no-mtime", "-f", format.selector(), "-x", "--audio-format", format.ext()])
+            .args(["--ffmpeg-location"]).arg(tools.dir.as_os_str())
+            .args(["--js-runtimes"]).arg(format!("deno:{}", tools.deno().display()))
+            .args(["--parse-metadata", "%(track,title)s:%(meta_title)s"])
+            .args(["--parse-metadata", "%(artist,creator,uploader)s:%(meta_artist)s"])
+            .args(["--replace-in-metadata", "meta_artist", "( - Topic|VEVO)$", ""])
+            .args(["--parse-metadata", ":(?P<meta_comment>)", "--parse-metadata", ":(?P<meta_description>)", "--parse-metadata", ":(?P<meta_synopsis>)"])
+            .args(["--parse-metadata", ":(?P<meta_date>)", "--parse-metadata", "%(release_year|)s:(?P<meta_date>\\d{4})"])
+            .args(["--embed-metadata", "--embed-thumbnail", "--convert-thumbnails", "jpg"])
+            .args(["--ppa", "ThumbnailsConvertor+FFmpeg_o:-c:v mjpeg -qmin 1 -qscale:v 1 -vf crop=\"'if(gt(ih,iw),iw,ih)':'if(gt(iw,ih),ih,iw)'\""])
+            .args(["--print", "after_move:MELODYX:%(filepath)s|%(release_year|)s|%(album|)s"])
+            .arg("-o").arg(work.join("audio.%(ext)s"));
+        if format == Format::MP3 { cmd.args(["--audio-quality", "0"]); }
+        #[cfg(windows)]
+        { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
+        let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("yt-dlp : {e}"))?;
+        let stderr = child.stderr.take();
+        let err_thread = std::thread::spawn(move || {
+            let mut last = String::new();
+            if let Some(e) = stderr { for l in std::io::BufReader::new(e).lines().map_while(Result::ok) { if l.contains("ERROR") { last = l } } }
+            last
+        });
+        let mut out_path: Option<PathBuf> = None;
+        let mut year = 0;
+        let mut album = String::new();
+        if let Some(out) = child.stdout.take() {
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                if let Some(rest) = line.strip_prefix("MELODYX:") {
+                    let mut parts = rest.rsplitn(3, '|');
+                    album = parts.next().unwrap_or("").to_string();
+                    year = parts.next().and_then(|y| y.parse().ok()).unwrap_or(0);
+                    out_path = parts.next().map(PathBuf::from);
+                } else if let Some(p) = line.split_whitespace().find(|w| w.ends_with('%')).and_then(|w| w.trim_end_matches('%').parse::<f32>().ok()) {
+                    self.set(&id, JobState::Running(p / 100.0));
+                } else if line.contains("[ExtractAudio]") || line.contains("[EmbedThumbnail]") || line.contains("[Metadata]") {
+                    self.set(&id, JobState::Finishing);
+                }
+            }
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let err = err_thread.join().unwrap_or_default();
+        if !status.success() {
+            let _ = std::fs::remove_dir_all(&work);
+            return Err(if err.is_empty() { "yt-dlp a échoué".into() } else { err.replace("ERROR: ", "") });
+        }
+        let src = out_path.filter(|p| p.exists())
+            .or_else(|| std::fs::read_dir(&work).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == format.ext())))
+            .ok_or("fichier introuvable après le téléchargement")?;
+        let mut name = song.file_name(format.ext());
+        if music_dir.join(&name).exists() {
+            let stem = name.trim_end_matches(&format!(".{}", format.ext())).to_string();
+            name = (2..).map(|k| format!("{stem} ({k}).{}", format.ext())).find(|n| !music_dir.join(n).exists()).unwrap();
+        }
+        let dest = music_dir.join(&name);
+        if std::fs::rename(&src, &dest).is_err() {
+            std::fs::copy(&src, &dest).map_err(|e| e.to_string())?;
+        }
+        let _ = std::fs::remove_dir_all(&work);
+        let tags = crate::library::read_tags(&dest);
+        let gain = tools.loudness(&dest).map(|lufs| (-14.0 - lufs).clamp(-12.0, 9.0));
+        Ok(LocalTrack {
+            id: id.clone(), file_name: name, title: if song.title.is_empty() { tags.title } else { song.title.clone() },
+            artist: if song.artist.is_empty() { tags.artist } else { song.artist.clone() },
+            album: if !song.album.is_empty() { song.album.clone() } else if !album.is_empty() { album } else { tags.album },
+            year: if year > 0 { year } else { tags.year }, duration_sec: if tags.duration_sec > 0 { tags.duration_sec } else { song.dur },
+            size_bytes: tags.size_bytes, added_at: now_ms(), bitrate_kbps: tags.bitrate_kbps, thumbnail_url: song.thumb.clone(),
+            album_id: song.album_id.clone(), artist_id: song.artist_id.clone(), gain_db: gain, ..Default::default()
+        })
+    }
+}
