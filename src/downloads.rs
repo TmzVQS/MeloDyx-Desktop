@@ -161,3 +161,25 @@ impl Downloads {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Téléchargement réel (MELO_LIVE=1 cargo test telechargement -- --ignored) avec les outils installés par l'appli.
+    #[test]
+    #[ignore]
+    fn telechargement() {
+        let dir = directories::ProjectDirs::from("io.github", "tmzvqs", "MeloDyx").unwrap().data_dir().join("outils");
+        let tools = Tools::new(dir);
+        assert!(tools.ready(), "lancer l'appli une fois pour installer les outils");
+        let tmp = std::env::temp_dir().join("melodyx-test-dl");
+        let _ = std::fs::create_dir_all(&tmp);
+        let d = Downloads::new();
+        let song = Song { id: "wU26xVT_vBU".into(), title: "One More Time (Radio Edit)".into(), artist: "Daft Punk".into(), dur: 320, ..Default::default() };
+        let t = d.run(&tools, &song, Format::M4A, &tmp, &tmp.join("travail")).expect("téléchargement");
+        println!("FICHIER {} {} octets, année {}, album « {} », gain {:?}", t.file_name, t.size_bytes, t.year, t.album, t.gain_db);
+        assert!(t.size_bytes > 4_000_000);
+        assert!(crate::library::embedded_cover(&tmp.join(&t.file_name)).is_some(), "pochette intégrée");
+    }
+}
