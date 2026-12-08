@@ -12,9 +12,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Pas de Mac ici : GitHub manque souvent de machines Mac (travail annulé après une longue attente).
+        # Le zip Mac est construit et joint par scripts/release.sh, lancé sur le Mac.
         include:
-          - os: macos-latest
-            asset: MeloDyx-Mac.zip
           - os: windows-latest
             asset: MeloDyx.exe
           - os: ubuntu-22.04
