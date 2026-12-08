@@ -29,7 +29,9 @@ fn platform() -> (&'static str, &'static str, &'static str) {
     if cfg!(target_os = "macos") {
         if cfg!(target_arch = "aarch64") { ("yt-dlp_macos", "darwin-arm64", "aarch64-apple-darwin") } else { ("yt-dlp_macos", "darwin-x64", "x86_64-apple-darwin") }
     } else if cfg!(windows) {
-        ("yt-dlp.exe", "win32-x64", "x86_64-pc-windows-msvc")
+        // Version « dossier » : pas d'extraction temporaire à chaque lancement (plus rapide, moins de blocages
+        // par les antivirus, et fonctionne aussi sous Wine/CrossOver)
+        ("yt-dlp_win.zip", "win32-x64", "x86_64-pc-windows-msvc")
     } else if cfg!(target_arch = "aarch64") {
         ("yt-dlp_linux_aarch64", "linux-arm64", "aarch64-unknown-linux-gnu")
     } else {
@@ -43,7 +45,9 @@ impl Tools {
         Tools { dir }
     }
 
-    pub fn ytdlp(&self) -> PathBuf { self.dir.join(exe("yt-dlp")) }
+    pub fn ytdlp(&self) -> PathBuf {
+        if cfg!(windows) { self.dir.join("yt-dlp").join("yt-dlp.exe") } else { self.dir.join(exe("yt-dlp")) }
+    }
     pub fn ffmpeg(&self) -> PathBuf { self.dir.join(exe("ffmpeg")) }
     pub fn ffprobe(&self) -> PathBuf { self.dir.join(exe("ffprobe")) }
     pub fn deno(&self) -> PathBuf { self.dir.join(exe("deno")) }
@@ -75,6 +79,13 @@ impl Tools {
             .and_then(|t| t.elapsed().ok()).is_some_and(|e| e.as_secs() < 86_400);
         if !self.ytdlp().exists() || !fresh {
             progress("Mise à jour de yt-dlp…".into());
+            if cfg!(windows) {
+                self.update_ytdlp_folder(ytdlp)?;
+                let _ = std::fs::write(&stamp, b"");
+                // Ancienne version en un seul fichier (avant 1.0.10) : plus utilisée
+                let _ = std::fs::remove_file(self.dir.join("yt-dlp.exe"));
+                return Ok(());
+            }
             let tmp = self.dir.join(exe("yt-dlp.nouveau"));
             if download(&format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{ytdlp}"), &tmp).is_ok() {
                 // Sous Windows, un yt-dlp en cours d'utilisation ne peut pas être remplacé : nouvel essai plus tard
@@ -89,6 +100,35 @@ impl Tools {
             // Fichiers téléchargés par l'appli elle-même : pas de quarantaine à lever, mais par sécurité
             let _ = Command::new("xattr").args(["-d", "com.apple.quarantine"]).arg(&p).output();
         }
+        Ok(())
+    }
+
+    /// Windows : yt-dlp en dossier (yt-dlp.exe + _internal), extrait à côté puis mis à la place d'un coup.
+    fn update_ytdlp_folder(&self, asset: &str) -> anyhow::Result<()> {
+        let zip = self.dir.join("yt-dlp.zip");
+        let fresh = self.dir.join("yt-dlp.nouveau");
+        let target = self.dir.join("yt-dlp");
+        let old = self.dir.join("yt-dlp.ancien");
+        let _ = std::fs::remove_dir_all(&fresh);
+        let _ = std::fs::remove_dir_all(&old);
+        let got = download(&format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}"), &zip)
+            .and_then(|_| unzip_all(&zip, &fresh));
+        let _ = std::fs::remove_file(&zip);
+        if let Err(e) = got {
+            let _ = std::fs::remove_dir_all(&fresh);
+            if self.ytdlp().exists() { return Ok(()) } // l'ancienne version reste utilisable
+            return Err(e.context("yt-dlp n'a pas pu être téléchargé"));
+        }
+        if !fresh.join("yt-dlp.exe").exists() { let _ = std::fs::remove_dir_all(&fresh); anyhow::bail!("yt-dlp : archive incomplète") }
+        // En cours d'utilisation, l'ancien dossier ne peut pas être déplacé : nouvel essai plus tard
+        if target.exists() && std::fs::rename(&target, &old).is_err() { let _ = std::fs::remove_dir_all(&fresh); return Ok(()) }
+        if let Err(e) = std::fs::rename(&fresh, &target) {
+            let _ = std::fs::rename(&old, &target);
+            let _ = std::fs::remove_dir_all(&fresh);
+            if self.ytdlp().exists() { return Ok(()) }
+            return Err(anyhow::anyhow!("yt-dlp n'a pas pu être installé : {e}"));
+        }
+        let _ = std::fs::remove_dir_all(&old);
         Ok(())
     }
 
@@ -142,6 +182,22 @@ pub fn download(url: &str, dest: &Path) -> anyhow::Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+/// Extrait toute l'archive dans `dest` (chemins hors du dossier refusés).
+fn unzip_all(zip: &Path, dest: &Path) -> anyhow::Result<()> {
+    let mut a = zip::ZipArchive::new(std::fs::File::open(zip)?)?;
+    std::fs::create_dir_all(dest)?;
+    for i in 0..a.len() {
+        let mut f = a.by_index(i)?;
+        let Some(rel) = f.enclosed_name() else { continue };
+        let out = dest.join(rel);
+        if f.is_dir() { std::fs::create_dir_all(&out)?; continue }
+        if let Some(parent) = out.parent() { std::fs::create_dir_all(parent)?; }
+        let mut w = std::fs::File::create(&out)?;
+        std::io::copy(&mut f, &mut w)?;
     }
     Ok(())
 }
