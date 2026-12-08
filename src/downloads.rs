@@ -141,7 +141,12 @@ impl Downloads {
         };
         // Limite d'âge (souvent le clip officiel « 18+ ») : la version audio du même titre sur YouTube Music,
         // enregistrée sous l'identifiant demandé pour que les playlists la retrouvent.
-        let (out_path, year, album) = match attempt(&id) {
+        // Erreur typique d'un yt-dlp dépassé (YouTube a changé) : mise à jour immédiate, puis un nouvel essai
+        let first = match attempt(&id) {
+            Err(e) if looks_outdated(&e) && tools.refresh_ytdlp() => attempt(&id),
+            r => r,
+        };
+        let (out_path, year, album) = match first {
             Err(e) if is_age_restricted(&e) => match crate::services::audio_version(song) {
                 Some(alt) => attempt(&alt.id).map_err(|e2| format!("{e} (version audio : {e2})"))?,
                 None => return Err(format!("Titre soumis à une limite d'âge, sans version audio trouvée ({e})")),
@@ -188,6 +193,13 @@ fn lossy_lines(r: impl std::io::Read) -> impl Iterator<Item = String> {
 }
 
 /// Refus de YouTube pour limite d'âge (et non vérification « robot »).
+/// Échec qui disparaît d'habitude avec la dernière version de yt-dlp.
+pub fn looks_outdated(err: &str) -> bool {
+    let e = err.to_lowercase();
+    ["requested format is not available", "signature", "sig function", "n challenge", "nsig", "unable to extract",
+     "older than 90 days", "http error 403", "please report this issue"].iter().any(|p| e.contains(p))
+}
+
 pub fn is_age_restricted(err: &str) -> bool {
     let e = err.to_lowercase();
     e.contains("confirm your age") || e.contains("age-restricted") || e.contains("age restricted") || e.contains("inappropriate for some users")

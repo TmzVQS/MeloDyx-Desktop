@@ -104,6 +104,18 @@ impl Tools {
     }
 
     /// Windows : yt-dlp en dossier (yt-dlp.exe + _internal), extrait à côté puis mis à la place d'un coup.
+    /// Mise à jour forcée de yt-dlp après un échec typique d'une version dépassée. Une seule à la fois, et pas
+    /// plus d'une par quart d'heure : les téléchargements en échec en même temps réessaient avec la nouvelle.
+    pub fn refresh_ytdlp(&self) -> bool {
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed().as_secs() < 900) { return true }
+        let _ = std::fs::remove_file(self.dir.join("yt-dlp.verifie"));
+        let ok = self.ensure(&|_| {}).is_ok();
+        *last = Some(std::time::Instant::now());
+        ok
+    }
+
     fn update_ytdlp_folder(&self, asset: &str) -> anyhow::Result<()> {
         let zip = self.dir.join("yt-dlp.zip");
         let fresh = self.dir.join("yt-dlp.nouveau");
