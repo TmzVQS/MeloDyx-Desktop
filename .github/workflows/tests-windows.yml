@@ -1,0 +1,22 @@
+# Binaire de tests Windows (à lancer ailleurs, par ex. sous Wine depuis une connexion que YouTube ne bloque pas).
+name: Tests Windows (binaire)
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compilation des tests
+        run: |
+          cargo test --lib --no-run --message-format=json | grep -o '"executable":"[^"]*melodyx-[^"]*\.exe"' | head -1 | cut -d'"' -f4 > exe.txt
+          cat exe.txt
+          mkdir -p dist && cp "$(cat exe.txt | sed 's#\\\\#/#g')" dist/melodyx-tests.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: melodyx-tests-windows
+          path: dist/melodyx-tests.exe
