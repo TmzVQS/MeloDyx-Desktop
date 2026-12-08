@@ -207,6 +207,21 @@ mod tests {
         tools
     }
 
+    /// Mise à jour de yt-dlp comme celle de l'appli (toutes les 6 h) : remplacée, utilisable, ancien fichier unique effacé.
+    #[test]
+    #[ignore]
+    fn mise_a_jour_outils() {
+        let tools = outils();
+        let stamp = tools.dir.join("yt-dlp.verifie");
+        let _ = std::fs::remove_file(&stamp);
+        tools.ensure(&|m| println!("{m}")).expect("mise à jour");
+        assert!(stamp.exists(), "vérification datée");
+        assert!(!cfg!(windows) || !tools.dir.join("yt-dlp.exe").exists(), "ancien yt-dlp.exe effacé");
+        let v = tools.version();
+        println!("yt-dlp {v}");
+        assert!(v.starts_with("20"), "yt-dlp répond");
+    }
+
     /// Ce que fait la synchro vers l'iPhone et le lecteur : Opus → M4A (pochette gardée) et Opus → WAV.
     #[test]
     #[ignore]
