@@ -304,15 +304,16 @@ pub fn recap(listens: &[Listen], from: Millis) -> Recap {
 
 #[cfg(test)]
 mod version_audio {
-    /// En direct (cargo test version_audio -- --ignored) : le clip d'un titre a bien une version audio distincte.
+    /// En direct (cargo test version_audio -- --ignored) : un clip soumis à une limite d'âge a bien une version
+    /// audio distincte (Lloyd, « Dedication To My Ex », refusé sans compte par YouTube).
     #[test]
     #[ignore]
     fn version_audio_du_clip() {
-        let clip = crate::model::Song { id: "hWqLuSnyqbI".into(), title: "When I'm Gone".into(), artist: "Eminem".into(), dur: 281, ..Default::default() };
+        let clip = crate::model::Song { id: "6kLq3WMV1nU".into(), title: "Dedication To My Ex (Miss That)".into(), artist: "Lloyd".into(), dur: 236, ..Default::default() };
         let alt = super::audio_version(&clip).expect("version audio trouvée");
         println!("{} {} — {} ({} s)", alt.id, alt.title, alt.artist, alt.dur);
         assert_ne!(alt.id, clip.id);
-        assert!(alt.artist.to_lowercase().contains("eminem"));
+        assert!(alt.artist.to_lowercase().contains("lloyd"));
         let rien = crate::model::Song { id: "x".into(), title: "zzqx titre inexistant 9471".into(), artist: "Personne Du Tout".into(), dur: 200, ..Default::default() };
         assert!(super::audio_version(&rien).is_none());
     }

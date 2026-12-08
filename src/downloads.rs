@@ -91,6 +91,8 @@ impl Downloads {
             let _ = std::fs::remove_dir_all(&work);
             std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
             let mut cmd = crate::tools::command(tools.ytdlp());
+            // Sortie en UTF-8 partout (Windows écrit sinon dans la page de code de la console)
+            cmd.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
             cmd.arg(format!("https://music.youtube.com/watch?v={source}"))
                 .args(["--no-playlist", "--newline", "--no-mtime", "-f", format.selector(), "-x", "--audio-format", format.ext()])
                 .args(["--ffmpeg-location"]).arg(tools.dir.as_os_str())
@@ -109,14 +111,14 @@ impl Downloads {
             let stderr = child.stderr.take();
             let err_thread = std::thread::spawn(move || {
                 let mut last = String::new();
-                if let Some(e) = stderr { for l in std::io::BufReader::new(e).lines().map_while(Result::ok) { if l.contains("ERROR") { last = l } } }
+                if let Some(e) = stderr { for l in lossy_lines(e) { if l.contains("ERROR") { last = l } } }
                 last
             });
             let mut out_path: Option<PathBuf> = None;
             let mut year = 0;
             let mut album = String::new();
             if let Some(out) = child.stdout.take() {
-                for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                for line in lossy_lines(out) {
                     if let Some(rest) = line.strip_prefix("MELODYX:") {
                         let mut parts = rest.rsplitn(3, '|');
                         album = parts.next().unwrap_or("").to_string();
@@ -172,6 +174,19 @@ impl Downloads {
     }
 }
 
+/// Lignes d'une sortie de programme, même si un octet n'est pas de l'UTF-8 : la lecture ne s'arrête jamais
+/// en route (sinon le programme, plus lu, peut rester bloqué, et son message d'erreur est perdu).
+fn lossy_lines(r: impl std::io::Read) -> impl Iterator<Item = String> {
+    let mut r = std::io::BufReader::new(r);
+    std::iter::from_fn(move || {
+        let mut buf = Vec::new();
+        match r.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string()),
+        }
+    })
+}
+
 /// Refus de YouTube pour limite d'âge (et non vérification « robot »).
 pub fn is_age_restricted(err: &str) -> bool {
     let e = err.to_lowercase();
@@ -224,6 +239,16 @@ mod tests {
 
     /// Téléchargement réel (MELO_LIVE=1 cargo test telechargement -- --ignored) avec les outils installés par l'appli.
     #[test]
+    fn lignes_non_utf8() {
+        let data: &[u8] = b"ligne 1\r\nERROR: you\x92re not a bot\nMELODYX:C:\\Musique\\caf\xe9.m4a|2001|\n";
+        let l: Vec<String> = lossy_lines(data).collect();
+        assert_eq!(l.len(), 3);
+        assert_eq!(l[0], "ligne 1");
+        assert!(l[1].starts_with("ERROR: you") && l[1].ends_with("re not a bot"));
+        assert!(l[2].starts_with("MELODYX:"));
+    }
+
+    #[test]
     #[ignore]
     fn telechargement() {
         let tools = outils();
@@ -249,7 +274,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::create_dir_all(&tmp);
         let d = Downloads::new();
-        let song = Song { id: "6kLq3WMV1nU".into(), title: "Dedication To My Ex (Miss That)".into(), artist: "Lloyd".into(), dur: 0, ..Default::default() };
+        let song = Song { id: "6kLq3WMV1nU".into(), title: "Dedication To My Ex (Miss That)".into(), artist: "Lloyd".into(), dur: 236, ..Default::default() };
         let t = d.run(&tools, &song, Format::M4A, &tmp, &tmp.join("travail")).expect("téléchargement par la version audio");
         println!("FICHIER {} ({}) {} octets, {} s", t.file_name, t.id, t.size_bytes, t.duration_sec);
         assert_eq!(t.id, "6kLq3WMV1nU");
