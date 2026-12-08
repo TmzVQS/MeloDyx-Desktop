@@ -63,12 +63,25 @@ pub fn call(endpoint: &str, mut body: Value) -> anyhow::Result<Value> {
     let visitor = VISITOR.lock().unwrap().clone();
     if let Some(v) = &visitor { client["visitorData"] = json!(v) }
     body["context"] = json!({"client": client});
-    let mut req = ureq::post(format!("https://music.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false"))
-        .header("Content-Type", "application/json").header("User-Agent", UA)
-        .header("Origin", "https://music.youtube.com").header("Referer", "https://music.youtube.com/")
-        .header("X-Youtube-Client-Name", "67").header("X-Youtube-Client-Version", WEB_REMIX_VERSION);
-    if let Some(v) = &visitor { req = req.header("X-Goog-Visitor-Id", v) }
-    let mut resp = req.send(serde_json::to_vec(&body)?)?;
+    let payload = serde_json::to_vec(&body)?;
+    // YouTube répond parfois 5xx/429 ou coupe la connexion un instant : deux nouvelles tentatives
+    let mut attempt = 0;
+    let mut resp = loop {
+        let mut req = ureq::post(format!("https://music.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false"))
+            .header("Content-Type", "application/json").header("User-Agent", UA)
+            .header("Origin", "https://music.youtube.com").header("Referer", "https://music.youtube.com/")
+            .header("X-Youtube-Client-Name", "67").header("X-Youtube-Client-Version", WEB_REMIX_VERSION);
+        if let Some(v) = &visitor { req = req.header("X-Goog-Visitor-Id", v) }
+        match req.send(&payload[..]) {
+            Ok(r) => break r,
+            Err(ureq::Error::StatusCode(c)) if attempt < 2 && (c >= 500 || c == 429) => {}
+            Err(ureq::Error::StatusCode(c)) => anyhow::bail!("YouTube a répondu {c}"),
+            Err(e) if attempt < 2 && !matches!(e, ureq::Error::StatusCode(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+        attempt += 1;
+        std::thread::sleep(std::time::Duration::from_millis(600 * attempt));
+    };
     let v: Value = serde_json::from_str(&resp.body_mut().with_config().limit(64 << 20).read_to_string()?)?;
     if visitor.is_none() && let Some(vd) = v["responseContext"]["visitorData"].as_str() {
         *VISITOR.lock().unwrap() = Some(vd.to_string());
