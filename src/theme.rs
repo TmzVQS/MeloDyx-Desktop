@@ -24,6 +24,28 @@ fn system_font() -> Option<(Vec<u8>, u32)> {
     candidates.iter().find_map(|p| std::fs::read(p).ok().map(|d| (d, 0)))
 }
 
+/// Polices de secours du système pour les écritures que la police principale n'a pas (chinois, japonais,
+/// coréen, arabe, thaï…) : sans elles, ces titres s'affichaient en carrés vides. La première trouvée de chaque groupe.
+fn fallback_fonts() -> Vec<(String, Vec<u8>)> {
+    let groups: &[&[&str]] = if cfg!(target_os = "macos") {
+        &[&["/System/Library/Fonts/Hiragino Sans GB.ttc", "/System/Library/Fonts/STHeiti Medium.ttc", "/System/Library/Fonts/STHeiti Light.ttc"],
+          &["/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc", "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc"],
+          &["/System/Library/Fonts/AppleSDGothicNeo.ttc"],
+          &["/System/Library/Fonts/Supplemental/Arial Unicode.ttf"]]
+    } else if cfg!(windows) {
+        &[&["C:\\Windows\\Fonts\\msyh.ttc", "C:\\Windows\\Fonts\\simsun.ttc"],
+          &["C:\\Windows\\Fonts\\YuGothM.ttc", "C:\\Windows\\Fonts\\meiryo.ttc", "C:\\Windows\\Fonts\\msgothic.ttc"],
+          &["C:\\Windows\\Fonts\\malgun.ttf"],
+          &["C:\\Windows\\Fonts\\seguisym.ttf"], &["C:\\Windows\\Fonts\\arial.ttf"]]
+    } else {
+        &[&["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc", "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"],
+          &["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf"]]
+    };
+    groups.iter().enumerate().filter_map(|(i, g)| g.iter().find_map(|p| std::fs::read(p).ok()).map(|d| (format!("secours{i}"), d))).collect()
+}
+
 pub fn install(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     if let Some((data, index)) = system_font() {
@@ -31,6 +53,12 @@ pub fn install(ctx: &egui::Context) {
         fd.index = index;
         fonts.font_data.insert("systeme".into(), Arc::new(fd));
         if let Some(f) = fonts.families.get_mut(&FontFamily::Proportional) { f.insert(0, "systeme".into()) }
+    }
+    for (name, data) in fallback_fonts() {
+        fonts.font_data.insert(name.clone(), Arc::new(egui::FontData::from_owned(data)));
+        for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+            if let Some(f) = fonts.families.get_mut(&fam) { f.push(name.clone()) }
+        }
     }
     ctx.set_fonts(fonts);
 
