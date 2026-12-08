@@ -15,7 +15,7 @@ use crate::theme::{self, ACCENT};
 #[derive(Clone, PartialEq, Debug)]
 pub enum Page {
     Home, Search, Songs, Albums, Artists, Playlists, Playlist(String), Album(String), Artist(String), OnlinePlaylist(String),
-    Browse(String, Option<String>, String), LocalAlbum(String), LocalArtist(String), Downloads, Devices, Settings, Recap, Trash,
+    Browse(String, Option<String>, String), LocalAlbum(String), LocalArtist(String), Downloads, Devices, Settings, Recap, Trash, Duplicates,
 }
 
 /// Résultats chargés en arrière-plan.
@@ -50,6 +50,7 @@ pub struct App {
     new_name: String,
     rename: Option<(String, String)>,
     recap_period: usize,
+    dups: Option<Vec<Vec<crate::model::LocalTrack>>>,
     status: String,
     selected: HashSet<String>,
     edit: Option<(String, TrackEdit)>,
@@ -79,7 +80,7 @@ impl App {
             core, player, page: start, history: vec![], cache: Default::default(), loading: HashSet::new(), query: String::new(),
             submitted: String::new(), filter: youtube::Filter::Songs, lib_filter: String::new(), side: Side::None, pending_load: None,
             pairing: None, pair_input: String::new(), import_link: String::new(), import_text: String::new(), import_name: String::new(),
-            new_name: String::new(), rename: None, recap_period: 1, status: String::new(), selected: HashSet::new(), edit: None,
+            new_name: String::new(), rename: None, recap_period: 1, dups: None, status: String::new(), selected: HashSet::new(), edit: None,
         };
         if app.player.current().is_some() { app.pending_load = Some((app.player.index, false, app.player.restore_position())) }
         app
@@ -570,6 +571,7 @@ impl App {
             if ui.add(egui::Button::new(RichText::new("▶ Lire").color(Color32::WHITE)).fill(ACCENT)).clicked() { self.play(songs.clone(), 0, false) }
             if ui.button("🔀 Aléatoire").clicked() { self.play(songs, 0, true) }
             if ui.button("📂 Ouvrir le dossier").clicked() { let d = self.core.lib.lock().unwrap().music_dir.clone(); open_path(&d) }
+            if ui.button("🔍 Doublons").clicked() { self.dups = None; self.go(Page::Duplicates) }
         });
         if tracks.is_empty() {
             ui.add_space(30.0);
@@ -724,6 +726,45 @@ impl App {
                 }
                 ui.vertical(|ui| self.song_row(ui, s, &songs, i, (!p.is_smart()).then_some(p.id.as_str())));
             });
+        }
+    }
+
+    fn page_duplicates(&mut self, ui: &mut Ui) {
+        ui.label(theme::title("Doublons"));
+        if self.dups.is_none() { self.dups = Some(self.core.lib.lock().unwrap().duplicates()) }
+        let groups = self.dups.clone().unwrap_or_default();
+        if groups.is_empty() { ui.label("Aucun doublon : chaque son n'est qu'une fois sur l'ordinateur."); return }
+        ui.label(RichText::new(format!("{} titres en plusieurs exemplaires. La meilleure copie est en premier ; supprimer garde ses places dans les playlists, et la suppression vaut pour tes autres appareils.", groups.len())).weak());
+        if ui.button(format!("Garder la meilleure copie partout ({} fichiers en moins)", groups.iter().map(|g| g.len() - 1).sum::<usize>())).clicked() {
+            let mut lib = self.core.lib.lock().unwrap();
+            for g in &groups { lib.keep_only(&g[0].id, &g[1..].iter().map(|t| t.id.clone()).collect::<Vec<_>>()) }
+            drop(lib);
+            self.core.say("Doublons supprimés");
+            self.dups = None;
+            return;
+        }
+        ui.add_space(8.0);
+        let mut action: Option<(String, Vec<String>)> = None;
+        egui::ScrollArea::vertical().id_salt("dups").show(ui, |ui| {
+            for g in &groups {
+                ui.label(RichText::new(format!("{} — {}", g[0].title, g[0].artist)).strong());
+                for (i, t) in g.iter().enumerate() {
+                    let n = self.core.lib.lock().unwrap().playlist_count(&t.id);
+                    ui.horizontal(|ui| {
+                        ui.label(format!("   {} · {} kbps · {}:{:02} · {} playlist(s) · {}", t.ext().to_uppercase(), t.bitrate_kbps, t.duration_sec / 60, t.duration_sec % 60, n, t.file_name));
+                        if i == 0 { ui.label(RichText::new("meilleure").color(Color32::from_rgb(60, 170, 90))); }
+                        if ui.button("Garder celle-ci").clicked() {
+                            action = Some((t.id.clone(), g.iter().filter(|o| o.id != t.id).map(|o| o.id.clone()).collect()));
+                        }
+                    });
+                }
+                ui.add_space(6.0);
+            }
+        });
+        if let Some((keep, others)) = action {
+            self.core.lib.lock().unwrap().keep_only(&keep, &others);
+            self.core.say("Copie en double supprimée");
+            self.dups = None;
         }
     }
 
@@ -1306,6 +1347,7 @@ impl eframe::App for App {
                 Page::Settings => self.page_settings(ui),
                 Page::Recap => self.page_recap(ui),
                 Page::Trash => self.page_trash(ui),
+                Page::Duplicates => self.page_duplicates(ui),
             });
         });
         // Renommer une playlist

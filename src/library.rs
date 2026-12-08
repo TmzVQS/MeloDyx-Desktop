@@ -390,6 +390,63 @@ impl Library {
         }
     }
 
+    /// Doublons : même titre (sans « (Remaster) », « (Official Audio) », « feat. »… mais « (Live) », « (Arcade Version) »
+    /// restent : ce sont d'autres versions), même artiste (ou l'un complète l'autre : « SEGA » / « SEGA 庄司 英徳 »),
+    /// durées à 4 s près. Dans chaque groupe, la meilleure copie d'abord : le plus haut débit, puis la plus présente
+    /// dans les playlists.
+    pub fn duplicates(&self) -> Vec<Vec<LocalTrack>> {
+        let noise = regex::Regex::new(r"(?i)\s*[(\[][^)\]]*(remaster|official|lyrics?|audio|video|clip|hd|hq)[^)\]]*[)\]]|\s+(feat\.|ft\.|featuring)\s+.*$").unwrap();
+        let mut groups: HashMap<String, Vec<LocalTrack>> = HashMap::new();
+        for t in &self.tracks {
+            let d = self.display(t);
+            // Les parenthèses restantes comptent : « (Arcade Version) » ≠ « (PlayStation2 Version) »
+            let key = norm(&noise.replace_all(&d.title, "").replace(['(', ')', '[', ']'], " "));
+            if key.is_empty() { continue }
+            groups.entry(key).or_default().push(d);
+        }
+        let artist = |a: &str| a.to_lowercase().trim().to_string();
+        let same_artist = |a: &str, b: &str| {
+            let (x, y) = (artist(a), artist(b));
+            let (s, l) = if x.len() <= y.len() { (x, y) } else { (y, x) };
+            !s.is_empty() && (s == l || l.starts_with(&format!("{s} ")) || l.starts_with(&format!("{s},")) || l.starts_with(&format!("{s} &")) || l.starts_with(&format!("{s}/")))
+        };
+        // Débit réel : celui du fichier, sinon taille / durée (les Opus n'indiquent pas le leur)
+        let kbps = |t: &LocalTrack| if t.bitrate_kbps > 0 { t.bitrate_kbps } else if t.duration_sec > 0 { t.size_bytes * 8 / t.duration_sec / 1000 } else { 0 };
+        let mut out: Vec<Vec<LocalTrack>> = vec![];
+        for (_, same) in groups.into_iter().filter(|(_, v)| v.len() > 1) {
+            let mut used = vec![false; same.len()];
+            for i in 0..same.len() {
+                if used[i] { continue }
+                let mut g = vec![same[i].clone()];
+                used[i] = true;
+                for j in i + 1..same.len() {
+                    if !used[j] && same_artist(&same[i].artist, &same[j].artist) && (same[i].duration_sec - same[j].duration_sec).abs() <= 4 {
+                        used[j] = true;
+                        g.push(same[j].clone());
+                    }
+                }
+                if g.len() > 1 { out.push(g) }
+            }
+        }
+        let uses = |id: &str| self.playlists.iter().filter(|p| p.entries.iter().any(|e| e.id == id)).count();
+        for g in &mut out {
+            for t in g.iter_mut() { t.bitrate_kbps = kbps(t) }
+            g.sort_by(|a, b| b.bitrate_kbps.cmp(&a.bitrate_kbps).then(uses(&b.id).cmp(&uses(&a.id))).then(a.added_at.cmp(&b.added_at)));
+        }
+        out.sort_by(|a, b| a[0].title.to_lowercase().cmp(&b[0].title.to_lowercase()));
+        out
+    }
+
+    /// Garde [keep] et supprime les autres copies : leurs places dans les playlists passent à la copie gardée.
+    pub fn keep_only(&mut self, keep: &str, others: &[String]) {
+        for o in others { self.relink(o, keep) }
+        self.save_playlists();
+        self.delete_tracks(&others.iter().cloned().collect());
+    }
+
+    /// Nombre de playlists qui contiennent ce morceau.
+    pub fn playlist_count(&self, id: &str) -> usize { self.playlists.iter().filter(|p| p.entries.iter().any(|e| e.id == id)).count() }
+
     pub fn relink(&mut self, old: &str, new: &str) {
         if old == new { return }
         for p in &mut self.playlists {
