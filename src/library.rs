@@ -56,6 +56,7 @@ impl Library {
             data_dir, music_dir, version: 1,
         };
         lib.ensure_favorites();
+        lib.drop_deleted_from_playlists();
         lib.sort_playlists();
         lib
     }
@@ -152,6 +153,20 @@ impl Library {
         self.deleted = merge_deleted(&self.deleted, &gone, now);
         write_json(&self.data_dir.join("morceaux-supprimes.json"), &self.deleted);
         self.remove_files(ids);
+        self.drop_deleted_from_playlists();
+        self.save_playlists();
+    }
+
+    /// Titres supprimés (ici ou ailleurs) qui traînent dans des playlists : retirés (retrait synchronisé). Sinon ils
+    /// restent « à télécharger » et reviennent en double au bout de 8 jours.
+    pub fn drop_deleted_from_playlists(&mut self) {
+        let have: HashSet<String> = self.tracks.iter().map(|t| t.id.clone()).collect();
+        let dead: HashSet<String> = self.deleted.iter().map(|d| d.id.clone()).filter(|id| !have.contains(id)).collect();
+        if dead.is_empty() { return }
+        let todo: Vec<(String, HashSet<String>)> = self.playlists.iter()
+            .map(|p| (p.id.clone(), p.entries.iter().filter(|e| dead.contains(&e.id)).map(|e| e.id.clone()).collect::<HashSet<String>>()))
+            .filter(|(_, ids)| !ids.is_empty()).collect();
+        for (id, ids) in todo { self.remove(&id, &ids) }
     }
 
     /// Ce morceau a-t-il été supprimé (ici ou sur un autre appareil) ces derniers jours ?
@@ -503,6 +518,7 @@ impl Library {
             .filter(|t| self.deleted.iter().any(|d| d.covers(&t.id, &t.title, &t.artist, t.duration_sec, t.added_at)))
             .map(|t| t.id.clone()).collect();
         if !gone.is_empty() { self.remove_files(&gone) }
+        self.drop_deleted_from_playlists();
         // Fichiers retrouvés par leur nom : leur lien YouTube revient
         for (id, name) in &m.downloads {
             if let Some(t) = self.tracks.iter_mut().find(|t| &t.file_name == name && t.id.starts_with(LOCAL_PREFIX)) { t.id = id.clone() }
