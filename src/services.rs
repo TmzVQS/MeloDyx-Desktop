@@ -204,6 +204,20 @@ fn score(nt: &str, na: &str, st: &str, sa: &str) -> (i32, i32) {
     (title, artist)
 }
 
+/// Version audio (YouTube Music) d'un titre dont la vidéo est bloquée (limite d'âge) : même titre, même
+/// artiste, durée proche, autre identifiant. None plutôt qu'un morceau qui ne correspond pas.
+pub fn audio_version(s: &Song) -> Option<Song> {
+    if s.title.trim().is_empty() { return None }
+    let q = [s.artist.as_str(), s.title.as_str()].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" ");
+    // Une seconde tentative : un raté réseau passager ne doit pas faire échouer le titre
+    let (items, _) = youtube::search(&q, youtube::Filter::Songs).or_else(|_| youtube::search(&q, youtube::Filter::Songs)).ok()?;
+    let (nt, na) = (norm(&s.title), norm(&s.artist));
+    items.into_iter().filter_map(|i| i.song).take(8)
+        .filter(|x| x.id != s.id && (s.dur <= 0 || x.dur <= 0 || (x.dur - s.dur).abs() <= 10))
+        .map(|x| { let sc = score(&nt, &na, &norm(&x.title), &norm(&x.artist)); (x, sc) })
+        .filter(|(_, sc)| sc.0 >= 2 && sc.1 >= 3).max_by_key(|(_, sc)| sc.0).map(|(x, _)| x)
+}
+
 /// Le titre correspondant sur YouTube Music (None = introuvable plutôt qu'un titre sans rapport).
 pub fn best_match(r: &SongRef) -> anyhow::Result<Option<Song>> {
     let q = [r.artist.as_str(), r.title.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" ");
@@ -286,4 +300,20 @@ pub fn recap(listens: &[Listen], from: Millis) -> Recap {
         r.months.push((["janv", "févr", "mars", "avr", "mai", "juin", "juil", "août", "sept", "oct", "nov", "déc"][m as usize].into(), n));
     }
     r
+}
+
+#[cfg(test)]
+mod version_audio {
+    /// En direct (cargo test version_audio -- --ignored) : le clip d'un titre a bien une version audio distincte.
+    #[test]
+    #[ignore]
+    fn version_audio_du_clip() {
+        let clip = crate::model::Song { id: "hWqLuSnyqbI".into(), title: "When I'm Gone".into(), artist: "Eminem".into(), dur: 281, ..Default::default() };
+        let alt = super::audio_version(&clip).expect("version audio trouvée");
+        println!("{} {} — {} ({} s)", alt.id, alt.title, alt.artist, alt.dur);
+        assert_ne!(alt.id, clip.id);
+        assert!(alt.artist.to_lowercase().contains("eminem"));
+        let rien = crate::model::Song { id: "x".into(), title: "zzqx titre inexistant 9471".into(), artist: "Personne Du Tout".into(), dur: 200, ..Default::default() };
+        assert!(super::audio_version(&rien).is_none());
+    }
 }

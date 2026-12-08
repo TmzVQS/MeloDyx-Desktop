@@ -16,6 +16,14 @@ use std::sync::Arc;
 pub const SERVICE: &str = "_melodyx._tcp.local.";
 pub const VERSION: i64 = 1;
 const MAX_SKEW_MS: i64 = 600_000;
+/// Port fixe du serveur de MeloDyx iPhone.
+pub const IPHONE_PORT: u16 = 47412;
+
+/// iPhone ou iPad (« iOS », « iPadOS ») : leur serveur écoute sur le port fixe IPHONE_PORT.
+pub fn is_apple_mobile(platform: &str) -> bool {
+    let p = platform.to_lowercase();
+    p.starts_with("ios") || p.starts_with("ipad")
+}
 
 pub fn new_key() -> Vec<u8> {
     use rand::RngExt;
@@ -124,7 +132,7 @@ impl Peer {
         (!p.id.is_empty() && p.key_bytes().len() == 32).then_some(p)
     }
 
-    fn bases(&self) -> Vec<String> {
+    pub fn bases(&self) -> Vec<String> {
         let Some(port) = self.port else { return vec![] };
         let mut out = vec![];
         if let Some(ip) = self.ip.as_ref().filter(|s| !s.is_empty()) {
@@ -167,6 +175,10 @@ pub trait SyncHost: Send + Sync + 'static {
     fn log(&self, line: String);
     /// Un autre appareil vient de se synchroniser avec celui-ci.
     fn received_from(&self, _id: &str) {}
+    /// Un appareil jumelé vient d'appeler : son adresse actuelle (IP de la connexion, port annoncé).
+    fn seen(&self, _id: &str, _ip: Option<String>, _port: Option<u16>) {}
+    /// Port de mon serveur, annoncé dans chaque requête (X-Melo-Port) pour que l'autre puisse me rappeler.
+    fn port(&self) -> u16 { 0 }
 }
 
 // ───────────────────────────── Serveur ─────────────────────────────
@@ -252,6 +264,10 @@ fn handle(host: &dyn SyncHost, mut req: tiny_http::Request) {
         return reply(req, 401, b"Signature refusee".to_vec(), "text/plain");
     }
     let key = key.unwrap();
+    // Adresse actuelle de l'appelant (pour pouvoir l'appeler à mon tour)
+    let caller_ip = req.remote_addr().map(|a| a.ip().to_canonical().to_string());
+    let caller_port = header(&req, "X-Melo-Port").and_then(|p| p.trim().parse::<u16>().ok()).filter(|p| *p > 0);
+    if !pairing && caller.is_some() { host.seen(&device, caller_ip.clone(), caller_port) }
     let sealed = |v: &[u8]| seal(v, &key).unwrap_or_default();
     let q = |name: &str| query.split('&').find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == name).map(|(_, v)| percent_decode(v)));
 
@@ -265,7 +281,9 @@ fn handle(host: &dyn SyncHost, mut req: tiny_http::Request) {
             let d = &v["device"];
             let id = d["id"].as_str().unwrap_or("").to_string();
             if id.is_empty() { return reply(req, 400, vec![], "text/plain") }
-            host.did_pair(Peer { id, name: d["name"].as_str().unwrap_or("Appareil").into(), platform: d["platform"].as_str().unwrap_or("").into(), key: b64url(&key), ..Default::default() });
+            let platform: String = d["platform"].as_str().unwrap_or("").into();
+            let port = caller_port.or_else(|| is_apple_mobile(&platform).then_some(IPHONE_PORT));
+            host.did_pair(Peer { id, name: d["name"].as_str().unwrap_or("Appareil").into(), platform, key: b64url(&key), ip: caller_ip.clone(), port, ..Default::default() });
             let me = host.me();
             reply(req, 200, sealed(&serde_json::to_vec(&serde_json::json!({"device": me})).unwrap()), "application/x-melodyx")
         }
@@ -313,7 +331,7 @@ fn handle(host: &dyn SyncHost, mut req: tiny_http::Request) {
             let file = match &tmp {
                 Some(p) => p.clone(),
                 None => {
-                    let p = std::env::temp_dir().join(format!("melodyx-in-{}.{}", new_id(), info.ext));
+                    let p = std::env::temp_dir().join(format!("melodyx-in-{}.{}", new_id(), safe_ext(&info.ext)));
                     if std::fs::write(&p, &body).is_err() { return reply(req, 500, vec![], "text/plain") }
                     p
                 }
@@ -346,7 +364,7 @@ impl std::fmt::Display for SyncError {
     }
 }
 
-fn request(peer: &Peer, me: &str, key: &[u8], method: &str, target: &str, body: &[u8], extra: &[(&str, String)], timeout: u64)
+fn request(peer: &Peer, me: &str, my_port: u16, key: &[u8], method: &str, target: &str, body: &[u8], extra: &[(&str, String)], timeout: u64)
     -> Result<(Vec<u8>, Option<String>), SyncError> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(timeout)))
@@ -358,7 +376,7 @@ fn request(peer: &Peer, me: &str, key: &[u8], method: &str, target: &str, body: 
         let sig = signature(key, method, target, &time, &sha);
         let url = format!("{base}{target}");
         let mut rb = ureq::http::Request::builder().method(method).uri(&url)
-            .header("X-Melo-Device", me).header("X-Melo-Time", &time).header("X-Body-SHA256", &sha).header("X-Melo-Sig", &sig);
+            .header("X-Melo-Device", me).header("X-Melo-Port", my_port.to_string()).header("X-Melo-Time", &time).header("X-Body-SHA256", &sha).header("X-Melo-Sig", &sig);
         for (k, v) in extra { rb = rb.header(*k, v) }
         let Ok(r) = rb.body(body.to_vec()) else { continue };
         match agent.run(r) {
@@ -380,7 +398,7 @@ pub fn pair(host: &dyn SyncHost, peer: &Peer) -> Result<Peer, SyncError> {
     let me = host.me();
     let key = peer.key_bytes();
     let body = seal(&serde_json::to_vec(&serde_json::json!({"device": me})).unwrap(), &key).map_err(|e| SyncError::Bad(e.to_string()))?;
-    let (data, _) = request(peer, &me.id, &key, "POST", "/v1/jumeler", &body, &[], 20)?;
+    let (data, _) = request(peer, &me.id, host.port(), &key, "POST", "/v1/jumeler", &body, &[], 20)?;
     let v: serde_json::Value = open(&data, &key).ok().and_then(|d| serde_json::from_slice(&d).ok()).ok_or(SyncError::Bad("réponse illisible".into()))?;
     let mut p = peer.clone();
     if let Some(n) = v["device"]["name"].as_str() { p.name = n.into() }
@@ -407,17 +425,17 @@ pub fn sync(host: &dyn SyncHost, peer: &Peer, playable: &[&str], progress: &dyn 
     let mut mine = host.export();
     mine.device = Some(me.clone());
     let body = seal(&serde_json::to_vec(&mine.to_json()).unwrap(), &key).map_err(bad)?;
-    let (data, _) = request(peer, &me.id, &key, "POST", "/v1/synchro", &body, &[], 120)?;
+    let (data, _) = request(peer, &me.id, host.port(), &key, "POST", "/v1/synchro", &body, &[], 120)?;
     let merged = Backup::parse(&open(&data, &key).map_err(bad)?).map_err(bad)?;
     host.apply(merged);
 
-    let (data, _) = request(peer, &me.id, &key, "GET", "/v1/morceaux", &[], &[], 30)?;
+    let (data, _) = request(peer, &me.id, host.port(), &key, "GET", "/v1/morceaux", &[], &[], 30)?;
     let theirs: Vec<TrackInfo> = serde_json::from_slice(&open(&data, &key).map_err(bad)?).map_err(|e| SyncError::Bad(e.to_string()))?;
     let wanted = if peer.receive { host.wanted(&theirs) } else { Vec::new() };
     for (i, t) in wanted.iter().enumerate() {
         progress(format!("Réception {}/{} : {}", i + 1, wanted.len(), t.title));
         let target = format!("/v1/morceaux/{}?formats={}", url_path(&t.id), playable.join(","));
-        match request(peer, &me.id, &key, "GET", &target, &[], &[], 600) {
+        match request(peer, &me.id, host.port(), &key, "GET", &target, &[], &[], 600) {
             Ok((file, name)) => {
                 let mut info = t.clone();
                 if let Some(n) = name.filter(|n| !n.is_empty()) {
@@ -425,7 +443,7 @@ pub fn sync(host: &dyn SyncHost, peer: &Peer, playable: &[&str], progress: &dyn 
                     info.name = n;
                 }
                 info.size = file.len() as i64;
-                let tmp = std::env::temp_dir().join(format!("melodyx-{}.{}", new_id(), info.ext));
+                let tmp = std::env::temp_dir().join(format!("melodyx-{}.{}", new_id(), safe_ext(&info.ext)));
                 let ok = std::fs::write(&tmp, &file).is_ok() && host.receive(&info, &tmp);
                 let _ = std::fs::remove_file(&tmp);
                 if ok { report.received += 1 } else { report.failed += 1 }
@@ -436,7 +454,7 @@ pub fn sync(host: &dyn SyncHost, peer: &Peer, playable: &[&str], progress: &dyn 
 
     let manifest = if peer.send { host.manifest() } else { Vec::new() };
     let body = seal(&serde_json::to_vec(&manifest).unwrap(), &key).map_err(bad)?;
-    let (data, _) = request(peer, &me.id, &key, "POST", "/v1/souhaits", &body, &[], 60)?;
+    let (data, _) = request(peer, &me.id, host.port(), &key, "POST", "/v1/souhaits", &body, &[], 60)?;
     let want: Vec<String> = serde_json::from_slice(&open(&data, &key).map_err(bad)?).unwrap_or_default();
     let to_send: Vec<&TrackInfo> = manifest.iter().filter(|t| want.contains(&t.id)).collect();
     for (i, t) in to_send.iter().enumerate() {
@@ -444,7 +462,7 @@ pub fn sync(host: &dyn SyncHost, peer: &Peer, playable: &[&str], progress: &dyn 
         let Some(path) = host.file(&t.id, &[]) else { continue };
         let Ok(bytes) = std::fs::read(&path) else { continue };
         let info = b64url(&serde_json::to_vec(t).unwrap());
-        match request(peer, &me.id, &key, "PUT", &format!("/v1/morceaux/{}", url_path(&t.id)), &bytes,
+        match request(peer, &me.id, host.port(), &key, "PUT", &format!("/v1/morceaux/{}", url_path(&t.id)), &bytes,
                       &[("X-Melo-Info", info), ("Content-Type", "application/octet-stream".into())], 600) {
             Ok(_) => report.sent += 1,
             Err(_) => report.failed += 1,

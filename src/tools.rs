@@ -11,6 +11,15 @@ pub struct Tools {
 
 const UA: &str = "MeloDyx";
 
+/// Commande pour un outil (sous Windows : sans fenêtre de console qui s'ouvre à chaque appel).
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(program);
+    #[cfg(windows)]
+    { use std::os::windows::process::CommandExt; c.creation_flags(0x08000000); }
+    c
+}
+
 fn exe(name: &str) -> String {
     if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }
 }
@@ -68,8 +77,9 @@ impl Tools {
             progress("Mise à jour de yt-dlp…".into());
             let tmp = self.dir.join(exe("yt-dlp.nouveau"));
             if download(&format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{ytdlp}"), &tmp).is_ok() {
-                std::fs::rename(&tmp, self.ytdlp())?;
-                let _ = std::fs::write(&stamp, b"");
+                // Sous Windows, un yt-dlp en cours d'utilisation ne peut pas être remplacé : nouvel essai plus tard
+                if std::fs::rename(&tmp, self.ytdlp()).is_ok() { let _ = std::fs::write(&stamp, b""); } else { let _ = std::fs::remove_file(&tmp); }
+                if !self.ytdlp().exists() { anyhow::bail!("yt-dlp n'a pas pu être installé"); }
             } else if !self.ytdlp().exists() {
                 anyhow::bail!("yt-dlp n'a pas pu être téléchargé");
             }
@@ -83,25 +93,34 @@ impl Tools {
     }
 
     pub fn version(&self) -> String {
-        Command::new(self.ytdlp()).arg("--version").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+        command(self.ytdlp()).arg("--version").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
     }
 
     /// Convertit un fichier (pour l'iPhone, qui ne lit pas l'Opus) : AAC 192 kbit/s, infos et pochette gardées.
     pub fn convert_to_m4a(&self, src: &Path, dest: &Path) -> bool {
-        Command::new(self.ffmpeg()).args(["-v", "error", "-y", "-i"]).arg(src)
-            .args(["-map", "0:a", "-map", "0:v?", "-c:a", "aac", "-b:a", "192k", "-c:v", "copy", "-disposition:v", "attached_pic", "-movflags", "+faststart"])
-            .arg(dest).status().is_ok_and(|s| s.success())
+        // Fichier provisoire propre à cet appel : deux demandes du même morceau ne se mélangent pas, et une
+        // conversion interrompue ne laisse jamais un M4A tronqué qui passerait pour prêt
+        let tmp = dest.with_extension(format!("{}.part", crate::model::new_id()));
+        let ok = command(self.ffmpeg()).args(["-v", "error", "-y", "-i"]).arg(src)
+            .args(["-map", "0:a", "-map", "0:v?", "-c:a", "aac", "-b:a", "192k", "-c:v", "copy", "-disposition:v", "attached_pic", "-movflags", "+faststart", "-f", "ipod"])
+            .arg(&tmp).status().is_ok_and(|s| s.success()) && std::fs::rename(&tmp, dest).is_ok();
+        if !ok { let _ = std::fs::remove_file(&tmp); }
+        ok
     }
 
     /// Décode en WAV (lecture des formats que le lecteur ne sait pas ouvrir, comme l'Opus).
     pub fn decode_to_wav(&self, src: &Path, dest: &Path) -> bool {
-        Command::new(self.ffmpeg()).args(["-v", "error", "-y", "-i"]).arg(src).args(["-vn", "-ac", "2", "-ar", "48000", "-f", "wav"]).arg(dest)
-            .status().is_ok_and(|s| s.success())
+        // Dans un fichier provisoire : un WAV à moitié écrit ne doit jamais passer pour prêt
+        let tmp = dest.with_extension("part");
+        let ok = command(self.ffmpeg()).args(["-v", "error", "-y", "-i"]).arg(src).args(["-vn", "-ac", "2", "-ar", "48000", "-f", "wav"]).arg(&tmp)
+            .status().is_ok_and(|s| s.success()) && std::fs::rename(&tmp, dest).is_ok();
+        if !ok { let _ = std::fs::remove_file(&tmp); }
+        ok
     }
 
     /// Volume intégré (EBU R128, en LUFS) d'un fichier.
     pub fn loudness(&self, src: &Path) -> Option<f64> {
-        let out = Command::new(self.ffmpeg()).args(["-hide_banner", "-nostats", "-i"]).arg(src)
+        let out = command(self.ffmpeg()).args(["-hide_banner", "-nostats", "-i"]).arg(src)
             .args(["-af", "ebur128=framelog=quiet", "-f", "null", "-"]).output().ok()?;
         let text = String::from_utf8_lossy(&out.stderr);
         let i = text.rfind("I:")?;
@@ -129,8 +148,13 @@ pub fn download(url: &str, dest: &Path) -> anyhow::Result<()> {
 fn unzip_one(zip: &Path, name: &str, dest: &Path) -> anyhow::Result<()> {
     let mut a = zip::ZipArchive::new(std::fs::File::open(zip)?)?;
     let mut f = a.by_name(name)?;
-    let mut out = std::fs::File::create(dest)?;
-    std::io::copy(&mut f, &mut out)?;
+    // Dans un fichier provisoire : une extraction interrompue ne laisse pas un outil abîmé qui passerait pour installé
+    let tmp = dest.with_extension("part");
+    {
+        let mut out = std::fs::File::create(&tmp)?;
+        std::io::copy(&mut f, &mut out)?;
+    }
+    std::fs::rename(&tmp, dest)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -97,6 +97,10 @@ pub struct Core {
     pub port: Mutex<u16>,
     pub ctx: Mutex<Option<eframe::egui::Context>>,
     pub syncing: Mutex<bool>,
+    /// Appareils vus par Bonjour (identifiant → adresse, port), jumelés ou pas encore.
+    pub discovered: Mutex<std::collections::HashMap<String, (Option<String>, u16)>>,
+    receiving: Mutex<()>,
+    busy_peers: Mutex<std::collections::HashSet<String>>,
     settings_path: PathBuf,
 }
 
@@ -114,7 +118,7 @@ impl Core {
             tools: Tools::new(data_dir.join("outils")), lib: Mutex::new(lib), settings: Mutex::new(settings), downloads: Downloads::new(),
             tools_status: Mutex::new(String::new()), pairing_key: Mutex::new(None), peer_states: Mutex::new(Default::default()),
             log: Mutex::new(vec![]), toast: Mutex::new(None), port: Mutex::new(0), ctx: Mutex::new(None), syncing: Mutex::new(false),
-            data_dir, settings_path,
+            discovered: Mutex::new(Default::default()), receiving: Mutex::new(()), busy_peers: Mutex::new(Default::default()), data_dir, settings_path,
         });
         core.save_settings();
         core
@@ -151,10 +155,13 @@ impl Core {
     pub fn start(self: &Arc<Core>) {
         // Outils de téléchargement (et mise à jour quotidienne de yt-dlp)
         let c = self.clone();
-        std::thread::spawn(move || {
+        std::thread::spawn(move || loop {
             let r = c.tools.ensure(&|m| { *c.tools_status.lock().unwrap() = m; c.repaint() });
+            let ok = r.is_ok();
             *c.tools_status.lock().unwrap() = match r { Ok(()) => String::new(), Err(e) => format!("Outils de téléchargement : {e}") };
             c.repaint();
+            // Nouvel essai dans 5 minutes en cas d'échec (pas de réseau…), sinon vérification de yt-dlp toutes les 6 heures
+            std::thread::sleep(Duration::from_secs(if ok { 6 * 3600 } else { 300 }));
         });
         // Fichiers déposés à la main dans le dossier de musique
         let c = self.clone();
@@ -222,6 +229,8 @@ impl Core {
                     if let mdns_sd::ServiceEvent::ServiceResolved(info) = ev {
                         let Some(id) = info.get_property_val_str("id").map(String::from) else { continue };
                         let ip = info.get_addresses_v4().iter().next().map(|a| a.to_string());
+                        c.discovered.lock().unwrap().insert(id.clone(), (ip.clone(), info.get_port()));
+                        if ip.is_none() { continue }
                         let mut changed = false;
                         {
                             let mut s = c.settings.lock().unwrap();
@@ -285,6 +294,19 @@ impl Core {
     }
 
     pub fn sync_with(self: &Arc<Core>, p: &Peer) {
+        // Une seule synchronisation à la fois avec un même appareil (bouton pendant la synchro automatique)
+        if !self.busy_peers.lock().unwrap().insert(p.id.clone()) { return }
+        struct Done<'a>(&'a Core, String);
+        impl Drop for Done<'_> { fn drop(&mut self) { self.0.busy_peers.lock().unwrap().remove(&self.1); } }
+        let _done = Done(self, p.id.clone());
+        // Dernière adresse connue (elle a pu changer depuis que la liste a été lue)
+        let p = &self.settings.lock().unwrap().peers.iter().find(|x| x.id == p.id).cloned().unwrap_or_else(|| p.clone());
+        if p.bases().is_empty() {
+            self.peer_states.lock().unwrap().insert(p.id.clone(), PeerState::Failed(format!(
+                "Adresse de {} encore inconnue : lance une synchronisation depuis {} (même Wi-Fi), l'ordinateur la retiendra", p.name, p.name)));
+            self.repaint();
+            return;
+        }
         self.peer_states.lock().unwrap().insert(p.id.clone(), PeerState::Syncing("Connexion…".into()));
         self.repaint();
         let host = HostRef(self.clone());
@@ -315,9 +337,10 @@ impl Core {
             let have = lib.ids();
             let mut seen = HashSet::new();
             let songs: Vec<Song> = lib.playlists.iter().filter(|p| p.auto_download && !p.is_smart())
-                .flat_map(|p| p.entries.iter()).filter(|e| !have.contains(&e.id) && !e.is_local() && seen.insert(e.id.clone()))
+                .flat_map(|p| p.entries.iter()).filter(|e| !e.is_local() && seen.insert(e.id.clone()))
                 .map(|e| e.song()).collect();
-            (songs, have)
+            // Déjà là sous un autre identifiant (reçu d'un autre appareil) : pas de second téléchargement
+            (lib.missing(&songs), have)
         };
         self.downloads.enqueue(songs, None, &have)
     }
@@ -389,7 +412,13 @@ impl SyncHost for HostRef {
                 peer.last_sync = old.last_sync;
                 peer.send = old.send;
                 peer.receive = old.receive;
-                if peer.ip.is_none() { peer.ip = old.ip.clone(); peer.port = old.port; }
+                if peer.ip.is_none() { peer.ip = old.ip.clone() }
+                if peer.port.is_none() { peer.port = old.port }
+            }
+            // Déjà vu par Bonjour avant le jumelage : son adresse est connue
+            if let Some((ip, port)) = self.0.discovered.lock().unwrap().get(&peer.id).cloned() {
+                if peer.ip.is_none() { peer.ip = ip }
+                if peer.port.is_none() { peer.port = Some(port) }
             }
             s.peers.retain(|p| p.id != peer.id);
             s.peers.push(peer.clone());
@@ -413,7 +442,16 @@ impl SyncHost for HostRef {
             let cache = self.0.data_dir.join("conversions");
             let _ = std::fs::create_dir_all(&cache);
             let out = cache.join(format!("{}.m4a", path.file_stem()?.to_string_lossy()));
-            if out.exists() || self.0.tools.convert_to_m4a(&path, &out) { return Some(out) }
+            if out.exists() { return Some(out) }
+            if self.0.tools.convert_to_m4a(&path, &out) {
+                // Copies gardées le temps d'être envoyées (un iPhone peut les reprendre plus tard) : les 60 plus récentes
+                let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&cache).into_iter().flatten().flatten()
+                    .map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "m4a"))
+                    .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p))).collect();
+                files.sort_by(|a, b| b.0.cmp(&a.0));
+                for (_, p) in files.into_iter().skip(60) { if p != out { let _ = std::fs::remove_file(p); } }
+                return Some(out)
+            }
         }
         None
     }
@@ -425,28 +463,54 @@ impl SyncHost for HostRef {
         sync::wanted(&scope, &lib.ids(), &songs, theirs, &lib.playlists, |_| true)
     }
     fn receive(&self, info: &TrackInfo, file: &std::path::Path) -> bool {
-        let mut lib = self.0.lib.lock().unwrap();
-        if lib.has(&info.id) { return true }
-        // Déjà là sous un autre identifiant (même titre, artiste et durée) : pas de copie
-        if sync::SongIndex::new(lib.tracks.iter().map(|t| (t.title.as_str(), t.artist.as_str(), t.duration_sec))).has(&info.title, &info.artist, info.dur) { return true }
-        let mut name = info.name.clone();
-        if lib.music_dir.join(&name).exists() {
-            let stem = std::path::Path::new(&info.name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            name = format!("{stem} ({}).{}", &info.id.chars().take(6).collect::<String>(), info.ext);
-        }
-        let dest = lib.music_dir.join(&name);
-        if std::fs::copy(file, &dest).is_err() { return false }
+        // Un seul morceau reçu à la fois : pas deux copies du même son, ni deux fichiers au même nom
+        let _one = self.0.receiving.lock().unwrap();
+        let (music_dir, name) = {
+            let lib = self.0.lib.lock().unwrap();
+            if lib.has(&info.id) { return true }
+            // Déjà là sous un autre identifiant (même titre, artiste et durée) : pas de copie
+            if sync::SongIndex::new(lib.tracks.iter().map(|t| (t.title.as_str(), t.artist.as_str(), t.duration_sec))).has(&info.title, &info.artist, info.dur) { return true }
+            // Le nom vient de l'autre appareil : jamais de dossier ni de caractère interdit
+            let mut name = safe_file_name(&info.name, &info.id, &info.ext);
+            if lib.music_dir.join(&name).exists() {
+                let p = std::path::Path::new(&name);
+                let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let ext = p.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let tag: String = info.id.chars().filter(|c| c.is_ascii_alphanumeric()).take(6).collect();
+                name = (1..).map(|k| if k == 1 { format!("{stem} ({tag}).{ext}") } else { format!("{stem} ({tag}-{k}).{ext}") })
+                    .find(|n| !lib.music_dir.join(n).exists()).unwrap();
+            }
+            (lib.music_dir.clone(), name)
+        };
+        // Copie et mesure du volume sans bloquer la bibliothèque (l'interface la lit à chaque image)
+        let dest = music_dir.join(&name);
+        if std::fs::copy(file, &dest).is_err() { let _ = std::fs::remove_file(&dest); return false }
         let size = std::fs::metadata(&dest).map(|m| m.len() as i64).unwrap_or(info.size);
         let mut t = info.local_track(&name, size);
         if let Some(l) = self.0.tools.loudness(&dest) { t.gain_db = Some((-14.0 - l).clamp(-12.0, 9.0)) }
-        lib.add_track(t);
-        drop(lib);
+        self.0.lib.lock().unwrap().add_track(t);
         self.0.downloads.cancel(&info.id);
         self.0.repaint();
         true
     }
-    fn fetch_for_peer(&self, songs: Vec<Song>) { self.0.enqueue(songs); }
+    fn fetch_for_peer(&self, songs: Vec<Song>) {
+        let songs = self.0.lib.lock().unwrap().missing(&songs);
+        self.0.enqueue(songs);
+    }
     fn log(&self, line: String) { self.0.note(line) }
+    fn port(&self) -> u16 { *self.0.port.lock().unwrap() }
+    fn seen(&self, id: &str, ip: Option<String>, port: Option<u16>) {
+        let changed = {
+            let mut s = self.0.settings.lock().unwrap();
+            let Some(p) = s.peers.iter_mut().find(|p| p.id == id) else { return };
+            let port = port.or(p.port).or_else(|| sync::is_apple_mobile(&p.platform).then_some(sync::IPHONE_PORT));
+            let ip = ip.or(p.ip.clone());
+            let changed = p.ip != ip || p.port != port;
+            p.ip = ip; p.port = port;
+            changed
+        };
+        if changed { self.0.save_settings() }
+    }
     fn received_from(&self, id: &str) {
         self.0.peer_states.lock().unwrap().insert(id.to_string(), PeerState::Ok(now_ms()));
         if let Some(p) = self.0.settings.lock().unwrap().peers.iter_mut().find(|p| p.id == id) { p.last_sync = Some(now_ms()) }

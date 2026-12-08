@@ -146,10 +146,8 @@ impl App {
 
     /// Fichier à lire : sur l'ordinateur, sinon téléchargé en cache par yt-dlp.
     fn resolve(&mut self, song: &Song) -> Option<Result<PathBuf, String>> {
-        if let Some(t) = self.core.lib.lock().unwrap().track(&song.id) {
-            let p = self.core.lib.lock().unwrap().path_of(t);
-            if p.exists() { return Some(Ok(p)) }
-        }
+        let local = { let lib = self.core.lib.lock().unwrap(); lib.find_song(song).map(|t| lib.path_of(t)) };
+        if let Some(p) = local && p.exists() { return Some(Ok(p)) }
         let Some(id) = song.youtube_id().map(String::from) else { return Some(Err("Fichier introuvable".into())) };
         if let Some(r) = self.cache.lock().unwrap().streams.get(&id) { return Some(r.clone()) }
         if self.loading.insert(format!("stream:{id}")) {
@@ -159,7 +157,7 @@ impl App {
                 let _ = std::fs::create_dir_all(&dir);
                 let out = dir.join(format!("{id}.m4a"));
                 let r = if out.exists() { Ok(out) } else if !core.tools.ready() { Err("Outils de téléchargement en cours d'installation…".to_string()) } else {
-                    let st = std::process::Command::new(core.tools.ytdlp())
+                    let st = crate::tools::command(core.tools.ytdlp())
                         .arg(format!("https://music.youtube.com/watch?v={id}")).args(["--no-playlist", "-f", "bestaudio[ext=m4a]/bestaudio", "-x", "--audio-format", "m4a"])
                         .arg("--ffmpeg-location").arg(&core.tools.dir).arg("--js-runtimes").arg(format!("deno:{}", core.tools.deno().display()))
                         .arg("-o").arg(dir.join(format!("{id}.%(ext)s"))).output();
@@ -170,6 +168,36 @@ impl App {
                     }
                 };
                 cache.lock().unwrap().streams.insert(id, r);
+                core.repaint();
+            });
+        }
+        None
+    }
+
+    /// Copie WAV d'un fichier Opus (faite une fois, en arrière-plan) ; None tant qu'elle n'est pas prête.
+    fn decoded(&mut self, src: &std::path::Path) -> Option<Result<PathBuf, String>> {
+        use sha2::Digest;
+        let dir = self.core.data_dir.join("ecoute");
+        let tag = hex::encode(&sha2::Sha256::digest(src.to_string_lossy().as_bytes())[..8]);
+        let wav = dir.join(format!("{tag}.wav"));
+        let key = format!("wav:{tag}");
+        if let Some(r) = self.cache.lock().unwrap().streams.get(&key) {
+            if r.is_err() || wav.exists() { return Some(r.clone()) }
+        }
+        if wav.exists() { return Some(Ok(wav)) }
+        if self.loading.insert(key.clone()) {
+            let (cache, core, src) = (self.cache.clone(), self.core.clone(), src.to_path_buf());
+            std::thread::spawn(move || {
+                let _ = std::fs::create_dir_all(&dir);
+                let r = if !core.tools.ffmpeg().exists() { Err("FFmpeg en cours d'installation, réessaie dans un instant".to_string()) }
+                    else if core.tools.decode_to_wav(&src, &wav) { Ok(wav.clone()) } else { Err("Lecture impossible (fichier illisible)".to_string()) };
+                // Les copies WAV sont grosses (≈ 50 Mo) : seules les 8 plus récentes sont gardées
+                let mut wavs: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir).into_iter().flatten().flatten()
+                    .map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wav"))
+                    .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p))).collect();
+                wavs.sort_by(|a, b| b.0.cmp(&a.0));
+                for (_, p) in wavs.into_iter().skip(8) { if p != wav { let _ = std::fs::remove_file(p); } }
+                cache.lock().unwrap().streams.insert(key.clone(), r);
                 core.repaint();
             });
         }
@@ -196,13 +224,16 @@ impl App {
             match self.resolve(&song) {
                 None => self.player.loading = true,
                 Some(Ok(path)) => {
+                    // Opus/Ogg/WebM : le lecteur ne sait pas les ouvrir, décodés en WAV en arrière-plan (sans figer la fenêtre)
+                    let path = if ["opus", "ogg", "webm"].contains(&path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default().as_str()) {
+                        match self.decoded(&path) {
+                            None => { self.player.loading = true; return }
+                            Some(Err(e)) => { self.pending_load = None; self.player.loading = false; self.player.error = Some(e); return }
+                            Some(Ok(wav)) => wav,
+                        }
+                    } else { path };
                     self.pending_load = None;
                     let gain = if self.core.settings.lock().unwrap().normalize { self.core.lib.lock().unwrap().track(&song.id).and_then(|t| t.gain_db).unwrap_or(0.0) } else { 0.0 };
-                    let path = if ["opus", "ogg", "webm"].contains(&path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default().as_str()) {
-                        let wav = self.core.data_dir.join("ecoute").join(format!("{}.wav", path.file_stem().unwrap().to_string_lossy()));
-                        if !wav.exists() { self.core.tools.decode_to_wav(&path, &wav); }
-                        wav
-                    } else { path };
                     self.player.load(i, &path, gain, at, autoplay);
                 }
                 Some(Err(e)) => { self.pending_load = None; self.player.loading = false; self.player.error = Some(e) }
@@ -232,7 +263,7 @@ impl App {
                 ui.label(RichText::new(sub).small().weak());
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.menu_button("⋯", |ui| self.song_menu(ui, song, local.as_ref(), playlist));
+                ui.menu_button(RichText::new("•••").size(10.0), |ui| self.song_menu(ui, song, local.as_ref(), playlist));
                 if fav { ui.label(RichText::new("♥").color(ACCENT)); }
             });
         }).response.interact(egui::Sense::click());
@@ -281,8 +312,8 @@ impl App {
             self.core.lib.lock().unwrap().remove(pid, &HashSet::from([song.id.clone()]));
             ui.close();
         }
-        if local.is_some() && ui.button("Supprimer de l'ordinateur").clicked() {
-            self.core.lib.lock().unwrap().delete_tracks(&HashSet::from([song.id.clone()]));
+        if let Some(t) = local && ui.button("Supprimer de l'ordinateur").clicked() {
+            self.core.lib.lock().unwrap().delete_tracks(&HashSet::from([t.id.clone()]));
             ui.close();
         }
     }
@@ -631,8 +662,8 @@ impl App {
         self.header(ui, songs.first().map(|s| s.thumb.as_str()).unwrap_or(""), &p.name, if p.folder.is_empty() { "" } else { &p.folder },
                     &format!("{} titres · {}", songs.len(), format_duration(total)), &songs);
         ui.horizontal_wrapped(|ui| {
-            let have = self.core.lib.lock().unwrap().ids();
-            let missing: Vec<Song> = songs.iter().filter(|s| !have.contains(&s.id) && s.youtube_id().is_some()).cloned().collect();
+            let (have, missing) = { let lib = self.core.lib.lock().unwrap(); (lib.ids(), lib.missing(&songs)) };
+            let missing: Vec<Song> = missing.into_iter().filter(|s| s.youtube_id().is_some()).collect();
             if !missing.is_empty() && ui.button(format!("⬇ Télécharger les {} manquants", missing.len())).clicked() {
                 let n = self.core.downloads.enqueue(missing, Some(p.id.clone()), &have);
                 self.core.say(format!("{n} titre(s) à télécharger"));
@@ -717,8 +748,7 @@ impl App {
             Some(Err(e)) => { ui.label(e); }
             Some(Ok(p)) => {
                 self.header(ui, &p.thumb, &p.title, p.artist_name.as_deref().unwrap_or(""), &[p.subtitle.clone(), p.second_subtitle.clone()].join(" · "), &p.songs);
-                let have = self.core.lib.lock().unwrap().ids();
-                let missing: Vec<Song> = p.songs.iter().filter(|s| !have.contains(&s.id)).cloned().collect();
+                let missing = self.core.lib.lock().unwrap().missing(&p.songs);
                 ui.horizontal(|ui| {
                     if missing.is_empty() { ui.label(RichText::new("✓ Album complet sur l'ordinateur").color(Color32::from_rgb(60, 170, 90))); }
                     else if ui.button(format!("⬇ Télécharger les {} manquants", missing.len())).clicked() { self.core.enqueue(missing); }
@@ -1048,7 +1078,8 @@ impl App {
         let ink = ui.visuals().strong_text_color();
         let weak = ui.visuals().weak_text_color();
         let total = ui.available_width();
-        ui.horizontal_centered(|ui| {
+        ui.horizontal(|ui| {
+            ui.set_min_height(54.0);
             ui.spacing_mut().item_spacing.x = 2.0;
             let start = ui.cursor().left();
             if theme::icon_button(ui, "🔀", 13.0, if self.player.shuffle { ACCENT } else { weak }).on_hover_text("Aléatoire").clicked() { self.player.toggle_shuffle() }
@@ -1091,7 +1122,7 @@ impl App {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             match &cur {
                                 Some(c) => {
-                                    let local = self.core.lib.lock().unwrap().track(&c.song.id).map(|t| self.core.lib.lock().unwrap().display(t));
+                                    let local = self.core.lib.lock().unwrap().display_of(&c.song.id);
                                     ui.add(egui::Label::new(theme::semibold(local.as_ref().map(|t| t.title.clone()).unwrap_or(c.song.title.clone())).size(12.0)).truncate());
                                     let artist = local.as_ref().map(|t| t.artist.clone()).unwrap_or(c.song.artist.clone());
                                     let sub = if self.player.loading { "Chargement…".to_string() } else { self.player.error.clone().unwrap_or(artist) };
@@ -1101,19 +1132,24 @@ impl App {
                                 }
                                 None => { ui.add_space(6.0); ui.label(theme::semibold("MéloDyx").size(12.0).color(weak)); ui.label(RichText::new("Choisis un titre à écouter").size(11.0).color(weak)); }
                             }
+                            // Progression : barre fine à hauteur fixe (cliquer ou glisser pour avancer)
                             let pos = self.player.position();
                             let dur = self.player.duration.max(1.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.label(RichText::new(format_duration(pos as i64).to_string()).size(10.0).color(weak));
-                                let mut p = pos as f32;
-                                ui.spacing_mut().slider_width = (ui.available_width() - 40.0).max(60.0);
-                                ui.spacing_mut().slider_rail_height = 3.0;
-                                ui.spacing_mut().interact_size.y = 12.0;
-                                let r = ui.add(egui::Slider::new(&mut p, 0.0..=dur as f32).show_value(false).handle_shape(egui::style::HandleShape::Circle));
-                                if r.drag_stopped() || (r.changed() && !r.dragged()) { self.player.seek(p as f64) }
-                                ui.label(RichText::new(format!("-{}", format_duration((dur - pos).max(0.0) as i64))).size(10.0).color(weak));
-                            });
+                            let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 12.0), egui::Sense::click_and_drag());
+                            let font = egui::FontId::proportional(9.5);
+                            let left = ui.painter().layout_no_wrap(format_duration(pos as i64).to_string(), font.clone(), weak);
+                            let right = ui.painter().layout_no_wrap(format!("-{}", format_duration((dur - pos).max(0.0) as i64)), font, weak);
+                            let track = egui::Rect::from_min_max(egui::pos2(rect.left() + 36.0, rect.center().y - 1.5), egui::pos2(rect.right() - 40.0, rect.center().y + 1.5));
+                            let drag_at = r.interact_pointer_pos().map(|p| ((p.x - track.left()) / track.width()).clamp(0.0, 1.0));
+                            let shown = if r.dragged() { drag_at.unwrap_or(0.0) } else { (pos / dur).clamp(0.0, 1.0) as f32 };
+                            let p = ui.painter();
+                            p.galley(egui::pos2(track.left() - 6.0 - left.size().x, rect.center().y - left.size().y / 2.0), left, weak);
+                            p.galley(egui::pos2(track.right() + 6.0, rect.center().y - right.size().y / 2.0), right, weak);
+                            p.rect_filled(track, 2, weak.gamma_multiply(0.35));
+                            let done = egui::Rect::from_min_max(track.min, egui::pos2(track.left() + track.width() * shown, track.max.y));
+                            p.rect_filled(done, 2, if cur.is_some() { weak } else { weak.gamma_multiply(0.35) });
+                            if r.hovered() || r.dragged() { p.circle_filled(egui::pos2(done.right(), track.center().y), 4.5, ink); }
+                            if cur.is_some() && (r.drag_stopped() || r.clicked()) && let Some(f) = drag_at { self.player.seek(f as f64 * dur) }
                         });
                     });
                     if let Some(c) = &cur && theme::icon_button(ui, if fav { "♥" } else { "♡" }, 14.0, ACCENT).clicked() { self.core.lib.lock().unwrap().toggle_favorite(&c.song); }
@@ -1164,7 +1200,7 @@ impl App {
                     None => {
                         if self.loading.insert(format!("lyrics:{key}")) {
                             let (cache, core, s) = (self.cache.clone(), self.core.clone(), c.song.clone());
-                            let local = core.lib.lock().unwrap().track(&s.id).map(|t| core.lib.lock().unwrap().display(t));
+                            let local = core.lib.lock().unwrap().display_of(&s.id);
                             std::thread::spawn(move || {
                                 let (t, a, d) = local.map(|t| (t.title, t.artist, t.duration_sec)).unwrap_or((s.title.clone(), s.artist.clone(), s.dur));
                                 let l = services::lyrics(&core.data_dir.join("paroles"), &t, &a, d);
@@ -1202,10 +1238,11 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.drive_player();
         if self.player.playing || self.player.loading { ctx.request_repaint_after(std::time::Duration::from_millis(250)) }
-        let mac = cfg!(target_os = "macos");
+        // Barre de titre du système partout (le contenu sous une barre transparente était coupé en bas sur Mac)
+        let mac = false;
         let panel_fill = ui.visuals().panel_fill;
-        egui::Panel::bottom("lecteur").exact_size(64.0)
-            .frame(egui::Frame::new().fill(panel_fill).stroke(theme::hairline(ui)).inner_margin(egui::Margin::symmetric(12, 0)))
+        egui::Panel::bottom("lecteur").resizable(false)
+            .frame(egui::Frame::new().fill(panel_fill).stroke(theme::hairline(ui)).inner_margin(egui::Margin::symmetric(12, 8)))
             .show(ui, |ui| self.player_bar(ui));
         egui::Panel::left("menu").resizable(false).exact_size(220.0)
             .frame(egui::Frame::new().fill(theme::sidebar_fill(ui)).inner_margin(egui::Margin { left: 10, right: 10, top: if mac { 40 } else { 12 }, bottom: 8 }))
@@ -1301,17 +1338,11 @@ impl eframe::App for App {
         let toast = self.core.toast.lock().unwrap().clone();
         if let Some((t, at)) = toast {
             if at.elapsed().as_secs() < 4 {
-                egui::Area::new(egui::Id::new("toast")).anchor(egui::Align2::CENTER_TOP, [0.0, 12.0]).show(&ctx, |ui| {
+                egui::Area::new(ui.scope_id().with("toast")).anchor(egui::Align2::CENTER_TOP, [0.0, 12.0]).show(&ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| { ui.label(RichText::new(t).strong().variation(*b"wght", 590.0)); });
                 });
                 ctx.request_repaint_after(std::time::Duration::from_millis(500));
             } else { *self.core.toast.lock().unwrap() = None }
-        }
-        if cfg!(target_os = "macos") {
-            let w = ctx.content_rect().width();
-            let r = ui.interact(egui::Rect::from_min_size(egui::pos2(80.0, 0.0), egui::vec2(w - 80.0, 26.0)), ui.id().with("deplacer"), egui::Sense::click_and_drag());
-            if r.drag_started() { ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag) }
-            if r.double_clicked() { let m = ctx.input(|i| i.viewport().maximized.unwrap_or(false)); ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!m)) }
         }
         let _ = &self.status;
         let _ = &self.selected;

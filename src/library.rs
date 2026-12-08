@@ -100,6 +100,24 @@ impl Library {
 
     pub fn path_of(&self, t: &LocalTrack) -> PathBuf { self.music_dir.join(&t.file_name) }
     pub fn track(&self, id: &str) -> Option<&LocalTrack> { self.tracks.iter().find(|t| t.id == id) }
+    /// Le fichier d'un titre : par son identifiant, sinon par son contenu (même titre, artiste et durée à 3 s
+    /// près) : un même son n'a pas toujours le même identifiant d'un appareil à l'autre.
+    pub fn find_song(&self, s: &Song) -> Option<&LocalTrack> {
+        self.track(&s.id).or_else(|| {
+            if s.title.trim().is_empty() { return None }
+            let (t, a) = (crate::sync::norm(&s.title), crate::sync::norm(&s.artist));
+            self.tracks.iter().find(|x| crate::sync::norm(&x.title) == t && crate::sync::norm(&x.artist) == a
+                && ((x.duration_sec - s.dur).abs() <= 3 || x.duration_sec == 0 || s.dur == 0))
+        })
+    }
+    /// Les titres de la liste qui ne sont pas sur l'ordinateur (ni par identifiant, ni par contenu).
+    pub fn missing(&self, songs: &[Song]) -> Vec<Song> {
+        let idx = crate::sync::SongIndex::new(self.tracks.iter().map(|t| (t.title.as_str(), t.artist.as_str(), t.duration_sec)));
+        let have = self.ids();
+        songs.iter().filter(|s| !have.contains(&s.id) && !idx.has(&s.title, &s.artist, s.dur)).cloned().collect()
+    }
+    /// Le morceau tel qu'affiché (corrections appliquées), en une seule prise du verrou.
+    pub fn display_of(&self, id: &str) -> Option<LocalTrack> { self.track(id).map(|t| self.display(t)) }
     pub fn has(&self, id: &str) -> bool { self.tracks.iter().any(|t| t.id == id) }
     pub fn ids(&self) -> HashSet<String> { self.tracks.iter().map(|t| t.id.clone()).collect() }
 

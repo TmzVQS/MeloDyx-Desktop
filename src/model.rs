@@ -41,12 +41,43 @@ impl Song {
         } else {
             format!("{} - {}", self.artist, self.title)
         };
-        let mut safe: String = base.chars().map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { ' ' } else { c }).collect();
-        safe = safe.split_whitespace().collect::<Vec<_>>().join(" ");
-        let safe: String = safe.chars().take(120).collect();
-        let safe = if safe.trim().is_empty() { self.id.clone() } else { safe.trim().to_string() };
-        format!("{safe}.{ext}")
+        format!("{}.{ext}", safe_stem(&base, &self.id))
     }
+}
+
+/// Partie d'un nom de fichier valable sur Mac, Windows et Linux : sans dossier, sans caractères interdits
+/// (\\ / : * ? " < > |), sans point ni espace final, sans nom réservé de Windows (CON, NUL, COM1…), 120 caractères au plus.
+pub fn safe_stem(raw: &str, fallback: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let mut safe: String = base.chars().map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { ' ' } else { c }).collect();
+    safe = safe.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut safe: String = safe.chars().take(120).collect();
+    while safe.ends_with(['.', ' ']) { safe.pop(); }
+    while safe.starts_with('.') { safe.remove(0); }
+    let upper = safe.split('.').next().unwrap_or("").trim().to_uppercase();
+    let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&upper.as_str())
+        || ((upper.starts_with("COM") || upper.starts_with("LPT")) && upper.len() == 4 && upper.as_bytes()[3].is_ascii_digit());
+    if reserved { safe.push('_') }
+    if safe.trim().is_empty() {
+        let f: String = fallback.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(60).collect();
+        if f.is_empty() { "morceau".into() } else { f }
+    } else { safe }
+}
+
+/// Extension sûre (lettres et chiffres, 5 au plus), pour un fichier temporaire.
+pub fn safe_ext(ext: &str) -> String {
+    let e: String = ext.chars().filter(|c| c.is_ascii_alphanumeric()).take(5).collect::<String>().to_lowercase();
+    if e.is_empty() { "bin".into() } else { e }
+}
+
+/// Nom de fichier sûr pour un morceau reçu d'un autre appareil (le nom vient de lui : jamais de dossier).
+pub fn safe_file_name(name: &str, fallback: &str, ext: &str) -> String {
+    let p = std::path::Path::new(name.rsplit(['/', '\\']).next().unwrap_or(""));
+    let ext: String = p.extension().map(|e| e.to_string_lossy().to_lowercase()).filter(|e| !e.is_empty()).unwrap_or_else(|| ext.to_lowercase())
+        .chars().filter(|c| c.is_ascii_alphanumeric()).take(5).collect();
+    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = safe_stem(&stem, fallback);
+    if ext.is_empty() { stem } else { format!("{stem}.{ext}") }
 }
 
 /// Un titre d'une playlist.
@@ -426,4 +457,30 @@ pub fn parse_duration(t: &str) -> Option<i64> {
 pub fn file_size(bytes: i64) -> String {
     let b = bytes as f64;
     if b >= 1e9 { format!("{:.1} Go", b / 1e9) } else if b >= 1e6 { format!("{:.0} Mo", b / 1e6) } else { format!("{:.0} Ko", b / 1e3) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noms_de_fichiers_surs() {
+        // Jamais de dossier : un nom venu d'un autre appareil reste dans le dossier de musique
+        assert_eq!(safe_file_name("../../.bashrc", "abc", "m4a"), "bashrc.m4a");
+        assert_eq!(safe_file_name("..\\..\\Windows\\evil.exe", "abc", "m4a"), "evil.exe");
+        assert_eq!(safe_file_name("/etc/passwd", "id-1", "opus"), "passwd.opus");
+        // Caractères interdits sous Windows, points et espaces finaux, noms réservés
+        assert_eq!(safe_file_name("AC/DC - T.N.T.m4a", "x", "m4a"), "DC - T.N.T.m4a");
+        assert_eq!(safe_file_name("Qui ? Moi : « oui ».opus", "x", "opus"), "Qui Moi « oui ».opus");
+        assert_eq!(safe_file_name("Titre. .m4a", "x", "m4a"), "Titre.m4a");
+        assert_eq!(safe_file_name("CON.m4a", "x", "m4a"), "CON_.m4a");
+        assert_eq!(safe_file_name("com1.mp3", "x", "mp3"), "com1_.mp3");
+        assert_eq!(safe_file_name("Comète.mp3", "x", "mp3"), "Comète.mp3");
+        // Vide ou sans extension
+        assert_eq!(safe_file_name("", "yt:Ab_1", "m4a"), "ytAb_1.m4a");
+        assert_eq!(safe_file_name("???", "", "opus"), "morceau.opus");
+        assert_eq!(safe_file_name("Sans extension", "x", "M4A"), "Sans extension.m4a");
+        let long = "a".repeat(300);
+        assert!(safe_file_name(&format!("{long}.m4a"), "x", "m4a").len() <= 124);
+    }
 }

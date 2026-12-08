@@ -6,7 +6,7 @@ use crate::tools::Tools;
 use std::collections::VecDeque;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -87,55 +87,65 @@ impl Downloads {
     pub fn run(&self, tools: &Tools, song: &Song, format: Format, music_dir: &Path, work_root: &Path) -> Result<LocalTrack, String> {
         let id = song.youtube_id().ok_or("pas de lien YouTube")?.to_string();
         let work = work_root.join(&id);
-        let _ = std::fs::remove_dir_all(&work);
-        std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-        let mut cmd = Command::new(tools.ytdlp());
-        cmd.arg(format!("https://music.youtube.com/watch?v={id}"))
-            .args(["--no-playlist", "--newline", "--no-mtime", "-f", format.selector(), "-x", "--audio-format", format.ext()])
-            .args(["--ffmpeg-location"]).arg(tools.dir.as_os_str())
-            .args(["--js-runtimes"]).arg(format!("deno:{}", tools.deno().display()))
-            .args(["--parse-metadata", "%(track,title)s:%(meta_title)s"])
-            .args(["--parse-metadata", "%(artist,creator,uploader)s:%(meta_artist)s"])
-            .args(["--replace-in-metadata", "meta_artist", "( - Topic|VEVO)$", ""])
-            .args(["--parse-metadata", ":(?P<meta_comment>)", "--parse-metadata", ":(?P<meta_description>)", "--parse-metadata", ":(?P<meta_synopsis>)"])
-            .args(["--parse-metadata", ":(?P<meta_date>)", "--parse-metadata", "%(release_year|)s:(?P<meta_date>\\d{4})"])
-            .args(["--embed-metadata", "--embed-thumbnail", "--convert-thumbnails", "jpg"])
-            .args(["--ppa", "ThumbnailsConvertor+FFmpeg_o:-c:v mjpeg -qmin 1 -qscale:v 1 -vf crop=\"'if(gt(ih,iw),iw,ih)':'if(gt(iw,ih),ih,iw)'\""])
-            .args(["--print", "after_move:MELODYX:%(filepath)s|%(release_year|)s|%(album|)s"])
-            .arg("-o").arg(work.join("audio.%(ext)s"));
-        if format == Format::MP3 { cmd.args(["--audio-quality", "0"]); }
-        #[cfg(windows)]
-        { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
-        let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("yt-dlp : {e}"))?;
-        let stderr = child.stderr.take();
-        let err_thread = std::thread::spawn(move || {
-            let mut last = String::new();
-            if let Some(e) = stderr { for l in std::io::BufReader::new(e).lines().map_while(Result::ok) { if l.contains("ERROR") { last = l } } }
-            last
-        });
-        let mut out_path: Option<PathBuf> = None;
-        let mut year = 0;
-        let mut album = String::new();
-        if let Some(out) = child.stdout.take() {
-            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
-                if let Some(rest) = line.strip_prefix("MELODYX:") {
-                    let mut parts = rest.rsplitn(3, '|');
-                    album = parts.next().unwrap_or("").to_string();
-                    year = parts.next().and_then(|y| y.parse().ok()).unwrap_or(0);
-                    out_path = parts.next().map(PathBuf::from);
-                } else if let Some(p) = line.split_whitespace().find(|w| w.ends_with('%')).and_then(|w| w.trim_end_matches('%').parse::<f32>().ok()) {
-                    self.set(&id, JobState::Running(p / 100.0));
-                } else if line.contains("[ExtractAudio]") || line.contains("[EmbedThumbnail]") || line.contains("[Metadata]") {
-                    self.set(&id, JobState::Finishing);
+        let attempt = |source: &str| -> Result<(Option<PathBuf>, i64, String), String> {
+            let _ = std::fs::remove_dir_all(&work);
+            std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+            let mut cmd = crate::tools::command(tools.ytdlp());
+            cmd.arg(format!("https://music.youtube.com/watch?v={source}"))
+                .args(["--no-playlist", "--newline", "--no-mtime", "-f", format.selector(), "-x", "--audio-format", format.ext()])
+                .args(["--ffmpeg-location"]).arg(tools.dir.as_os_str())
+                .args(["--js-runtimes"]).arg(format!("deno:{}", tools.deno().display()))
+                .args(["--parse-metadata", "%(track,title)s:%(meta_title)s"])
+                .args(["--parse-metadata", "%(artist,creator,uploader)s:%(meta_artist)s"])
+                .args(["--replace-in-metadata", "meta_artist", "( - Topic|VEVO)$", ""])
+                .args(["--parse-metadata", ":(?P<meta_comment>)", "--parse-metadata", ":(?P<meta_description>)", "--parse-metadata", ":(?P<meta_synopsis>)"])
+                .args(["--parse-metadata", ":(?P<meta_date>)", "--parse-metadata", "%(release_year|)s:(?P<meta_date>\\d{4})"])
+                .args(["--embed-metadata", "--embed-thumbnail", "--convert-thumbnails", "jpg"])
+                .args(["--ppa", "ThumbnailsConvertor+FFmpeg_o:-c:v mjpeg -qmin 1 -qscale:v 1 -vf crop=\"'if(gt(ih,iw),iw,ih)':'if(gt(iw,ih),ih,iw)'\""])
+                .args(["--print", "after_move:MELODYX:%(filepath)s|%(release_year|)s|%(album|)s"])
+                .arg("-o").arg(work.join("audio.%(ext)s"));
+            if format == Format::MP3 { cmd.args(["--audio-quality", "0"]); }
+            let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("yt-dlp : {e}"))?;
+            let stderr = child.stderr.take();
+            let err_thread = std::thread::spawn(move || {
+                let mut last = String::new();
+                if let Some(e) = stderr { for l in std::io::BufReader::new(e).lines().map_while(Result::ok) { if l.contains("ERROR") { last = l } } }
+                last
+            });
+            let mut out_path: Option<PathBuf> = None;
+            let mut year = 0;
+            let mut album = String::new();
+            if let Some(out) = child.stdout.take() {
+                for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                    if let Some(rest) = line.strip_prefix("MELODYX:") {
+                        let mut parts = rest.rsplitn(3, '|');
+                        album = parts.next().unwrap_or("").to_string();
+                        year = parts.next().and_then(|y| y.parse().ok()).unwrap_or(0);
+                        out_path = parts.next().map(PathBuf::from);
+                    } else if let Some(p) = line.split_whitespace().find(|w| w.ends_with('%')).and_then(|w| w.trim_end_matches('%').parse::<f32>().ok()) {
+                        self.set(&id, JobState::Running(p / 100.0));
+                    } else if line.contains("[ExtractAudio]") || line.contains("[EmbedThumbnail]") || line.contains("[Metadata]") {
+                        self.set(&id, JobState::Finishing);
+                    }
                 }
             }
-        }
-        let status = child.wait().map_err(|e| e.to_string())?;
-        let err = err_thread.join().unwrap_or_default();
-        if !status.success() {
-            let _ = std::fs::remove_dir_all(&work);
-            return Err(if err.is_empty() { "yt-dlp a échoué".into() } else { err.replace("ERROR: ", "") });
-        }
+            let status = child.wait().map_err(|e| e.to_string())?;
+            let err = err_thread.join().unwrap_or_default();
+            if !status.success() {
+                let _ = std::fs::remove_dir_all(&work);
+                return Err(if err.is_empty() { "yt-dlp a échoué".into() } else { err.replace("ERROR: ", "") });
+            }
+            Ok((out_path, year, album))
+        };
+        // Limite d'âge (souvent le clip officiel « 18+ ») : la version audio du même titre sur YouTube Music,
+        // enregistrée sous l'identifiant demandé pour que les playlists la retrouvent.
+        let (out_path, year, album) = match attempt(&id) {
+            Err(e) if is_age_restricted(&e) => match crate::services::audio_version(song) {
+                Some(alt) => attempt(&alt.id).map_err(|e2| format!("{e} (version audio : {e2})"))?,
+                None => return Err(format!("Titre soumis à une limite d'âge, sans version audio trouvée ({e})")),
+            },
+            r => r?,
+        };
         let src = out_path.filter(|p| p.exists())
             .or_else(|| std::fs::read_dir(&work).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == format.ext())))
             .ok_or("fichier introuvable après le téléchargement")?;
@@ -160,6 +170,12 @@ impl Downloads {
             album_id: song.album_id.clone(), artist_id: song.artist_id.clone(), gain_db: gain, ..Default::default()
         })
     }
+}
+
+/// Refus de YouTube pour limite d'âge (et non vérification « robot »).
+pub fn is_age_restricted(err: &str) -> bool {
+    let e = err.to_lowercase();
+    e.contains("confirm your age") || e.contains("age-restricted") || e.contains("age restricted") || e.contains("inappropriate for some users")
 }
 
 #[cfg(test)]
