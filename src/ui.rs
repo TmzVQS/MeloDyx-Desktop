@@ -1139,7 +1139,7 @@ impl App {
                             let font = egui::FontId::proportional(9.5);
                             // Compteur toujours lisible (0:00 au début, -0:00 à la fin) ; rien sans titre en cours
                             let clock = |t: f64| { let t = t.max(0.0) as i64; if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, t % 3600 / 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) } };
-                            let (l, rt) = if cur.is_some() { (clock(pos), format!("-{}", clock(dur - pos))) } else { (String::new(), String::new()) };
+                            let (l, rt) = if cur.is_some() && self.player.duration > 1.0 { (clock(pos), format!("-{}", clock(dur - pos))) } else { (String::new(), String::new()) };
                             let left = ui.painter().layout_no_wrap(l, font.clone(), weak);
                             let right = ui.painter().layout_no_wrap(rt, font, weak);
                             let track = egui::Rect::from_min_max(egui::pos2(rect.left() + 36.0, rect.center().y - 1.5), egui::pos2(rect.right() - 40.0, rect.center().y + 1.5));
