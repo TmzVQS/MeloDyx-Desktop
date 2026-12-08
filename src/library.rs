@@ -149,7 +149,16 @@ impl Library {
     pub fn delete_tracks(&mut self, ids: &HashSet<String>) {
         let now = now_ms();
         let gone: Vec<DeletedTrack> = self.tracks.iter().filter(|t| ids.contains(&t.id) && !t.id.starts_with(LOCAL_PREFIX))
-            .map(|t| { let d = self.display(t); DeletedTrack { id: t.id.clone(), title: d.title, artist: d.artist, dur: t.duration_sec, at: now } }).collect();
+            .map(|t| {
+                let d = self.display(t);
+                let mut g = DeletedTrack { id: t.id.clone(), title: d.title, artist: d.artist, dur: t.duration_sec, at: now };
+                // Doublon retiré (le même son reste) : la suppression ne vaut que pour cet identifiant, sinon elle
+                // effacerait aussi la copie gardée, ici et sur les autres appareils
+                if self.tracks.iter().any(|r| !ids.contains(&r.id) && { let rd = self.display(r); g.covers("", &rd.title, &rd.artist, r.duration_sec, 0) }) {
+                    g.title.clear(); g.artist.clear();
+                }
+                g
+            }).collect();
         self.deleted = merge_deleted(&self.deleted, &gone, now);
         write_json(&self.data_dir.join("morceaux-supprimes.json"), &self.deleted);
         self.remove_files(ids);
