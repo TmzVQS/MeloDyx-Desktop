@@ -241,7 +241,9 @@ fn handle(host: &dyn SyncHost, mut req: tiny_http::Request) {
         let sig = header(&req, "X-Melo-Sig")?;
         let sha = header(&req, "X-Body-SHA256")?.to_lowercase();
         let ms: i64 = time.parse().ok()?;
-        if (now_ms() - ms).abs() > MAX_SKEW_MS || sha != actual { return None }
+        // Un morceau (GET/PUT /v1/morceaux/…) peut partir plus tard : transferts d'arrière-plan de l'iPhone
+        let max = if path.starts_with("/v1/morceaux/") { 24 * 3_600_000 } else { MAX_SKEW_MS };
+        if (now_ms() - ms).abs() > max || sha != actual { return None }
         (signature(key, &method, &target, &time, &sha) == sig).then_some(())
     })().is_some();
     let cleanup = |t: &Option<PathBuf>| { if let Some(p) = t { let _ = std::fs::remove_file(p); } };
