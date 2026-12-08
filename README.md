@@ -1,0 +1,33 @@
+# 🎵 MéloDyx Desktop
+
+MéloDyx pour **Mac, Windows et Linux** (Rust + egui), avec les mêmes fonctions et le même format de données que
+[MéloDyx Android](https://github.com/TmzVQS/MeloDyx).
+
+| | |
+|---|---|
+| 🔍 **Recherche et téléchargement** | YouTube Music via yt-dlp, en M4A, Opus ou MP3, avec titre, artiste, année et pochette intégrés. |
+| 🔄 **Mes appareils** | Jumelage une fois par QR code, puis tout se synchronise par le Wi-Fi de la maison : playlists, favoris, historique, corrections **fusionnés** (rien n'est remplacé) et morceaux téléchargés échangés. Détails : [SYNCHRO.md](https://github.com/TmzVQS/MeloDyx/blob/main/docs/SYNCHRO.md). |
+| 📶 **Internet ou Wi-Fi** | Télécharger les titres manquants par internet, seulement depuis mes appareils par le Wi-Fi, ou les deux. |
+| 🔁 **Conversion automatique** | Un appareil qui ne lit pas l'Opus (iPhone) reçoit les morceaux convertis en M4A (AAC 192 kbit/s, infos et pochette gardées). |
+| 💼 **Sauvegardes** | Une sauvegarde d'un appareil se restaure sur un autre ; « Fusionner » réunit les deux. |
+
+## 📥 Installer
+
+Télécharge la [dernière version](../../releases/latest) :
+
+- **Mac** (Apple Silicon) : `MeloDyx-Mac.zip`
+- **Windows** : `MeloDyx.exe`
+- **Linux** : `MeloDyx-x86_64.AppImage`
+
+yt-dlp, FFmpeg et Deno s'installent tout seuls au premier lancement (yt-dlp est mis à jour chaque jour).
+
+## 🛠️ Construire
+
+```sh
+cargo test
+packaging/macos.sh   # Mac → dist/MeloDyx-Mac.zip
+packaging/linux.sh   # Linux → dist/MeloDyx-x86_64.AppImage
+cargo build --release   # Windows → target/release/melodyx.exe
+```
+
+L'action GitHub « Release » construit les trois fichiers et les joint à la release à chaque tag `vX.Y.Z`.
