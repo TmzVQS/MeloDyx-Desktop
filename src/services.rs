@@ -282,16 +282,21 @@ pub fn recap(listens: &[Listen], from: Millis) -> Recap {
     r.days = days.len();
     r.tracks = titles.len();
     let mut a: Vec<(String, usize, i64)> = artists.values().cloned().map(|(n, c, s)| (n, c, s / 60)).collect();
-    a.sort_by(|x, y| y.1.cmp(&x.1));
+    // Ordre stable à égalité (sinon la liste change à chaque image, dès que la souris bouge)
+    a.sort_by(|x, y| y.1.cmp(&x.1).then(y.2.cmp(&x.2)).then(x.0.cmp(&y.0)));
     r.artists = a.into_iter().take(10).collect();
     let mut t: Vec<(String, String, usize)> = titles.into_values().collect();
-    t.sort_by(|x, y| y.2.cmp(&x.2));
+    t.sort_by(|x, y| y.2.cmp(&x.2).then(x.0.cmp(&y.0)).then(x.1.cmp(&y.1)));
     r.titles = t.into_iter().take(20).collect();
     let days: Vec<chrono::NaiveDate> = days.into_iter().collect();
     let (mut best, mut run) = (if days.is_empty() { 0 } else { 1 }, 1);
     for w in days.windows(2) { run = if (w[1] - w[0]).num_days() == 1 { run + 1 } else { 1 }; best = best.max(run) }
     r.streak = best;
-    if from > 0 { r.new_artists = first_artist.into_values().filter(|(_, at)| *at >= from).map(|(n, _)| n).take(15).collect() }
+    if from > 0 {
+        let mut n: Vec<(String, i64)> = first_artist.into_values().filter(|(_, at)| *at >= from).collect();
+        n.sort_by(|x, y| x.1.cmp(&y.1).then(x.0.cmp(&y.0)));
+        r.new_artists = n.into_iter().map(|(n, _)| n).take(15).collect();
+    }
     let now = chrono::Local::now();
     for back in (0..12).rev() {
         let m = (now.month0() as i32 - back).rem_euclid(12) as u32;
