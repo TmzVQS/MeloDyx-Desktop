@@ -198,4 +198,25 @@ mod tests {
         assert!(t.size_bytes > 4_000_000);
         assert!(crate::library::embedded_cover(&tmp.join(&t.file_name)).is_some(), "pochette intégrée");
     }
+
+    /// Clip soumis à une limite d'âge (MELO_LIVE=1 cargo test limite_d_age -- --ignored) : la version audio
+    /// est téléchargée et rangée sous l'identifiant demandé.
+    #[test]
+    #[ignore]
+    fn limite_d_age() {
+        assert!(is_age_restricted("ERROR: [youtube] x: Sign in to confirm your age. This video may be inappropriate for some users."));
+        assert!(!is_age_restricted("ERROR: [youtube] x: Sign in to confirm you're not a bot"));
+        let dir = directories::ProjectDirs::from("io.github", "tmzvqs", "MeloDyx").unwrap().data_dir().join("outils");
+        let tools = Tools::new(dir);
+        assert!(tools.ready(), "lancer l'appli une fois pour installer les outils");
+        let tmp = std::env::temp_dir().join("melodyx-test-age");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let d = Downloads::new();
+        let song = Song { id: "6kLq3WMV1nU".into(), title: "Dedication To My Ex (Miss That)".into(), artist: "Lloyd".into(), dur: 0, ..Default::default() };
+        let t = d.run(&tools, &song, Format::M4A, &tmp, &tmp.join("travail")).expect("téléchargement par la version audio");
+        println!("FICHIER {} ({}) {} octets, {} s", t.file_name, t.id, t.size_bytes, t.duration_sec);
+        assert_eq!(t.id, "6kLq3WMV1nU");
+        assert!(t.size_bytes > 1_000_000);
+    }
 }
