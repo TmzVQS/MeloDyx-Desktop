@@ -10,3 +10,4 @@ pub mod player;
 pub mod core;
 pub mod services;
 pub mod ui;
+pub mod theme;

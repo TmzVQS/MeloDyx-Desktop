@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-const ACCENT: Color32 = Color32::from_rgb(232, 69, 95);
+use crate::theme::{self, ACCENT};
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Page {
@@ -62,11 +62,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext, core: Arc<Core>) -> App {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         *core.ctx.lock().unwrap() = Some(cc.egui_ctx.clone());
-        cc.egui_ctx.all_styles_mut(|style| {
-            style.visuals.selection.bg_fill = ACCENT;
-            style.visuals.hyperlink_color = ACCENT;
-            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        });
+        theme::install(&cc.egui_ctx);
         let mut player = Player::new(core.data_dir.join("file.json"));
         {
             let s = core.settings.lock().unwrap();
@@ -228,7 +224,7 @@ impl App {
             ui.set_min_height(46.0);
             self.cover(ui, song, 40.0);
             ui.vertical(|ui| {
-                ui.label(RichText::new(&title).strong().color(if current { ACCENT } else { ui.visuals().strong_text_color() }));
+                ui.label(RichText::new(&title).strong().variation(*b"wght", 590.0).color(if current { ACCENT } else { ui.visuals().strong_text_color() }));
                 let mut sub = artist.clone();
                 let d = local.as_ref().map(|t| t.duration_sec).unwrap_or(song.dur);
                 if d > 0 { sub = format!("{sub} · {}", format_duration(d)) }
@@ -299,9 +295,9 @@ impl App {
             let img = if it.thumb.is_empty() { None } else { Some(egui::Image::new(it.thumb.clone()).fit_to_exact_size(egui::vec2(w, w)).corner_radius(rounding).sense(egui::Sense::click())) };
             let clicked = match img {
                 Some(i) => ui.add(i).clicked(),
-                None => ui.add_sized([w, 40.0], egui::Button::new(RichText::new(&it.title).strong())).clicked(),
+                None => ui.add_sized([w, 40.0], egui::Button::new(RichText::new(&it.title).strong().variation(*b"wght", 590.0))).clicked(),
             };
-            let t = ui.add(egui::Label::new(RichText::new(&it.title).strong()).truncate().sense(egui::Sense::click()));
+            let t = ui.add(egui::Label::new(RichText::new(&it.title).strong().variation(*b"wght", 590.0)).truncate().sense(egui::Sense::click()));
             if !it.subtitle.is_empty() { ui.add(egui::Label::new(RichText::new(&it.subtitle).small().weak()).truncate()); }
             if clicked || t.clicked() { self.open_item(it, all) }
         });
@@ -323,7 +319,7 @@ impl App {
 
     fn shelf(&mut self, ui: &mut Ui, s: &youtube::Shelf) {
         ui.horizontal(|ui| {
-            ui.heading(&s.title);
+            ui.label(theme::section(s.title.clone()));
             if let Some(m) = &s.more_id && ui.link("Plus").clicked() { self.go(Page::Browse(m.clone(), s.more_params.clone(), s.title.clone())) }
         });
         if s.items.iter().all(|i| i.song.is_some()) && s.items.len() > 4 {
@@ -347,7 +343,7 @@ impl App {
             if !thumb.is_empty() { ui.add(egui::Image::new(thumb.to_string()).fit_to_exact_size(egui::vec2(180.0, 180.0)).corner_radius(14)); }
             ui.vertical(|ui| {
                 ui.add_space(20.0);
-                ui.label(RichText::new(title).size(28.0).strong());
+                ui.label(RichText::new(title).size(28.0).strong().variation(*b"wght", 590.0));
                 if !sub.is_empty() { ui.label(RichText::new(sub).color(ACCENT).size(16.0)); }
                 if !detail.is_empty() { ui.label(RichText::new(detail).weak()); }
                 ui.add_space(8.0);
@@ -363,7 +359,7 @@ impl App {
     // ───────────── Pages ─────────────
 
     fn page_home(&mut self, ui: &mut Ui) {
-        ui.heading(RichText::new("Accueil").size(26.0));
+        ui.label(theme::title("Accueil"));
         let (recent, top, added, pins) = {
             let lib = self.core.lib.lock().unwrap();
             let pins = self.core.settings.lock().unwrap().pins.clone();
@@ -379,7 +375,7 @@ impl App {
         }
         for (title, list) in [("Écoutés récemment", recent), ("Tes plus écoutés", top), ("Derniers ajouts", added)] {
             if list.is_empty() { continue }
-            ui.heading(title);
+            ui.label(theme::section(title));
             ui.columns(2, |cols| { for (i, s) in list.iter().enumerate() { self.song_row(&mut cols[i % 2], s, &list, i, None) } });
             ui.add_space(12.0);
         }
@@ -534,7 +530,7 @@ impl App {
         let tracks = self.filtered_tracks();
         let bytes = self.core.lib.lock().unwrap().total_bytes();
         ui.horizontal(|ui| {
-            ui.heading(RichText::new("Morceaux").size(26.0));
+            ui.label(theme::title("Morceaux"));
             ui.label(RichText::new(format!("{} · {}", tracks.len(), file_size(bytes))).weak());
         });
         ui.horizontal(|ui| {
@@ -556,7 +552,7 @@ impl App {
     }
 
     fn page_albums(&mut self, ui: &mut Ui) {
-        ui.heading(RichText::new("Albums").size(26.0));
+        ui.label(theme::title("Albums"));
         let mut albums: HashMap<String, Vec<LocalTrack>> = HashMap::new();
         for t in self.filtered_tracks() { if !t.album.is_empty() { albums.entry(format!("{}|{}", norm(&t.album), norm(&main_artist(&t.artist)))).or_default().push(t) } }
         let mut list: Vec<Vec<LocalTrack>> = albums.into_values().collect();
@@ -567,7 +563,7 @@ impl App {
                     ui.vertical(|ui| {
                         ui.set_width(150.0);
                         self.cover(ui, &a[0].song(), 150.0);
-                        if ui.add(egui::Label::new(RichText::new(&a[0].album).strong()).truncate().sense(egui::Sense::click())).clicked() { self.go(Page::LocalAlbum(a[0].album.clone())) }
+                        if ui.add(egui::Label::new(RichText::new(&a[0].album).strong().variation(*b"wght", 590.0)).truncate().sense(egui::Sense::click())).clicked() { self.go(Page::LocalAlbum(a[0].album.clone())) }
                         ui.add(egui::Label::new(RichText::new(main_artist(&a[0].artist)).small().weak()).truncate());
                     });
                 }
@@ -576,7 +572,7 @@ impl App {
     }
 
     fn page_artists(&mut self, ui: &mut Ui) {
-        ui.heading(RichText::new("Artistes").size(26.0));
+        ui.label(theme::title("Artistes"));
         let mut by: std::collections::BTreeMap<String, usize> = Default::default();
         for t in self.filtered_tracks() { *by.entry(main_artist(&t.artist)).or_default() += 1 }
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -600,7 +596,7 @@ impl App {
     }
 
     fn page_playlists(&mut self, ui: &mut Ui) {
-        ui.heading(RichText::new("Playlists").size(26.0));
+        ui.label(theme::title("Playlists"));
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut self.new_name).hint_text("Nom de la nouvelle playlist").desired_width(240.0));
             if ui.button("➕ Créer").clicked() && !self.new_name.trim().is_empty() {
@@ -701,7 +697,7 @@ impl App {
     }
 
     fn page_trash(&mut self, ui: &mut Ui) {
-        ui.heading("Supprimées récemment");
+        ui.label(theme::section("Supprimées récemment"));
         let trash = self.core.lib.lock().unwrap().trash.clone();
         if trash.is_empty() { ui.label("La corbeille est vide."); }
         for p in &trash {
@@ -770,7 +766,7 @@ impl App {
                 ui.horizontal(|ui| {
                     if !p.thumb.is_empty() { ui.add(egui::Image::new(p.thumb.clone()).fit_to_exact_size(egui::vec2(160.0, 160.0)).corner_radius(80)); }
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(&p.title).size(28.0).strong());
+                        ui.label(RichText::new(&p.title).size(28.0).strong().variation(*b"wght", 590.0));
                         ui.label(RichText::new(&p.subtitle).weak());
                         if let Some(r) = p.radio_id.clone() && ui.add(egui::Button::new(RichText::new("📻 Radio de l'artiste").color(Color32::WHITE)).fill(ACCENT)).clicked() {
                             let key = format!("artistradio:{r}");
@@ -780,7 +776,7 @@ impl App {
                 });
                 let mine: Vec<Song> = self.core.lib.lock().unwrap().display_tracks().into_iter().filter(|t| norm(&main_artist(&t.artist)) == norm(&p.title)).map(|t| t.song()).collect();
                 if !mine.is_empty() {
-                    ui.heading("Sur ton ordinateur");
+                    ui.label(theme::section("Sur ton ordinateur"));
                     for (i, s) in mine.iter().enumerate().take(6) { self.song_row(ui, s, &mine, i, None) }
                 }
                 for s in &p.shelves { self.shelf(ui, s) }
@@ -790,7 +786,7 @@ impl App {
     }
 
     fn page_browse(&mut self, ui: &mut Ui, id: &str, params: Option<String>, title: &str) {
-        ui.heading(RichText::new(title).size(26.0));
+        ui.label(theme::title(title));
         let key = format!("browse:{id}:{}", params.clone().unwrap_or_default());
         let idc = id.to_string();
         match self.fetch_page(&key, move || youtube::page(&idc, params.as_deref())) {
@@ -800,7 +796,7 @@ impl App {
                 for (i, s) in p.songs.iter().enumerate() { self.song_row(ui, s, &p.songs, i, None) }
                 for s in &p.shelves {
                     if s.items.iter().all(|i| i.kind == Kind::Mood) {
-                        ui.heading(&s.title);
+                        ui.label(theme::section(s.title.clone()));
                         ui.horizontal_wrapped(|ui| { for it in &s.items { if ui.button(&it.title).clicked() { self.go(Page::Browse(it.id.clone(), it.params.clone(), it.title.clone())) } } });
                     } else { self.shelf(ui, s) }
                 }
@@ -809,7 +805,7 @@ impl App {
     }
 
     fn page_downloads(&mut self, ui: &mut Ui) {
-        ui.heading(RichText::new("Téléchargements").size(26.0));
+        ui.label(theme::title("Téléchargements"));
         let st = self.core.tools_status.lock().unwrap().clone();
         if !st.is_empty() { ui.label(RichText::new(st).color(ACCENT)); }
         ui.horizontal(|ui| {
@@ -824,7 +820,7 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             for j in jobs {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{} — {}", j.song.title, j.song.artist)).strong());
+                    ui.label(RichText::new(format!("{} — {}", j.song.title, j.song.artist)).strong().variation(*b"wght", 590.0));
                     match j.state {
                         crate::downloads::JobState::Waiting => { ui.label("en attente"); }
                         crate::downloads::JobState::Running(p) => { ui.add(egui::ProgressBar::new(p).desired_width(160.0).show_percentage()); }
@@ -838,116 +834,162 @@ impl App {
     }
 
     fn page_devices(&mut self, ui: &mut Ui) {
-        ui.heading(RichText::new("Mes appareils").size(26.0));
-        ui.label("Synchronise playlists, favoris, historique et morceaux avec MeloDyx sur ton iPhone, ton téléphone Android ou un autre ordinateur, par le Wi-Fi. Rien n'est remplacé : ce qui manque d'un côté est repris de l'autre.");
-        ui.add_space(8.0);
+        ui.label(theme::title("Mes appareils"));
+        ui.label(RichText::new("Playlists, favoris, historique et morceaux se synchronisent par le Wi-Fi avec MéloDyx sur ton iPhone, ton Android ou un autre ordinateur. Rien n'est remplacé : ce qui manque d'un côté est repris de l'autre.").weak());
         let mut changed = false;
         {
             let mut s = self.core.settings.lock().unwrap();
-            ui.horizontal(|ui| { ui.label("Nom de cet ordinateur"); changed |= ui.text_edit_singleline(&mut s.device_name).changed(); });
-            changed |= ui.checkbox(&mut s.sync_enabled, "Synchroniser automatiquement (toutes les 5 minutes)").changed();
-            ui.horizontal(|ui| {
-                ui.label("Titres manquants :");
-                for (v, l) in [("internet", "par internet (YouTube)"), ("wifi", "depuis mes appareils seulement"), ("both", "mes appareils d'abord, sinon internet")] {
-                    changed |= ui.radio_value(&mut s.source, v.to_string(), l).changed();
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("Recevoir :");
-                for (v, l) in [("playlists", "les morceaux de mes playlists"), ("all", "tous les morceaux de mes appareils"), ("none", "aucun")] {
-                    changed |= ui.radio_value(&mut s.scope, v.to_string(), l).changed();
-                }
+            theme::group(ui, "Cet ordinateur", |g| {
+                g.row("Nom", "", |ui| changed |= ui.add(egui::TextEdit::singleline(&mut s.device_name).desired_width(220.0)).changed());
+                changed |= g.toggle("Synchronisation automatique", "toutes les 5 minutes, quand un appareil est sur le Wi-Fi", &mut s.sync_enabled);
+                g.row("Titres manquants", "d'où viennent les morceaux qui ne sont pas encore ici", |ui| {
+                    let label = match s.source.as_str() { "internet" => "Par internet", "wifi" => "Mes appareils seulement", _ => "Mes appareils, sinon internet" };
+                    egui::ComboBox::from_id_salt("source").selected_text(label).width(220.0).show_ui(ui, |ui| {
+                        for (v, l) in [("internet", "Par internet"), ("wifi", "Mes appareils seulement"), ("both", "Mes appareils, sinon internet")] {
+                            changed |= ui.selectable_value(&mut s.source, v.to_string(), l).changed();
+                        }
+                    });
+                });
+                g.row("Recevoir", "morceaux copiés depuis mes autres appareils", |ui| {
+                    let label = match s.scope.as_str() { "playlists" => "Ceux de mes playlists", "all" => "Tous", _ => "Aucun" };
+                    egui::ComboBox::from_id_salt("scope").selected_text(label).width(220.0).show_ui(ui, |ui| {
+                        for (v, l) in [("playlists", "Ceux de mes playlists"), ("all", "Tous"), ("none", "Aucun")] {
+                            changed |= ui.selectable_value(&mut s.scope, v.to_string(), l).changed();
+                        }
+                    });
+                });
             });
         }
         if changed { self.core.save_settings() }
-        ui.add_space(10.0);
-        ui.heading("Appareils jumelés");
+
         let peers = self.core.settings.lock().unwrap().peers.clone();
-        if peers.is_empty() { ui.label(RichText::new("Aucun pour l'instant.").weak()); }
-        for p in &peers {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{} ({})", p.name, p.platform)).strong());
-                let st = self.core.peer_states.lock().unwrap().get(&p.id).cloned().unwrap_or(PeerState::Idle);
-                ui.label(RichText::new(match st {
-                    PeerState::Idle => p.last_sync.map(|t| format!("dernière synchro {}", ago(t))).unwrap_or("jamais synchronisé".into()),
-                    PeerState::Syncing(m) => m, PeerState::Ok(t) => format!("synchronisé {}", ago(t)), PeerState::Failed(e) => format!("⚠ {e}"),
-                }).weak());
-                if ui.button("Synchroniser").clicked() { let (c, pp) = (self.core.clone(), p.clone()); std::thread::spawn(move || c.sync_with(&pp)); }
-                if ui.button("Oublier").clicked() { self.core.forget_peer(&p.id) }
-            });
-            ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                let (mut send, mut receive) = (p.send, p.receive);
-                let a = ui.checkbox(&mut send, format!("Envoyer mes morceaux à {}", p.name)).changed();
-                let b = ui.checkbox(&mut receive, format!("Recevoir ses morceaux")).changed();
-                if a || b { self.core.set_peer_exchange(&p.id, send, receive) }
-            });
-        }
-        ui.label(RichText::new("Les playlists, favoris et l'historique sont toujours réunis ; ces cases ne règlent que l'échange des morceaux (fichiers).").weak());
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if ui.button("Afficher mon QR code").clicked() { self.pairing = self.core.begin_pairing() }
-            ui.add(egui::TextEdit::singleline(&mut self.pair_input).hint_text("ou colle le lien melodyx://jumeler… d'un autre appareil").desired_width(380.0));
-            if ui.button("Jumeler").clicked() && !self.pair_input.is_empty() {
-                let (c, l) = (self.core.clone(), std::mem::take(&mut self.pair_input));
-                std::thread::spawn(move || match c.pair_with_link(&l) { Ok(p) => c.say(format!("Jumelé avec {}", p.name)), Err(e) => c.say(e) });
+        theme::group(ui, "Appareils jumelés", |g| {
+            if peers.is_empty() { g.full(|ui| { ui.label(RichText::new("Aucun appareil pour l'instant. Jumelle ton téléphone ci-dessous.").weak()); }); }
+            for p in &peers {
+                g.full(|ui| {
+                    ui.horizontal(|ui| {
+                        let icon = match p.platform.to_lowercase().as_str() { x if x.contains("ios") || x.contains("iphone") => "📱", x if x.contains("android") => "📱", _ => "💻" };
+                        ui.label(RichText::new(icon).size(22.0));
+                        ui.vertical(|ui| {
+                            ui.label(theme::semibold(&p.name));
+                            let st = self.core.peer_states.lock().unwrap().get(&p.id).cloned().unwrap_or(PeerState::Idle);
+                            let (txt, col) = match st {
+                                PeerState::Idle => (p.last_sync.map(|t| format!("{} · dernière synchro {}", p.platform, ago(t))).unwrap_or(format!("{} · jamais synchronisé", p.platform)), ui.visuals().weak_text_color()),
+                                PeerState::Syncing(m) => (m, ACCENT),
+                                PeerState::Ok(t) => (format!("{} · synchronisé {}", p.platform, ago(t)), ui.visuals().weak_text_color()),
+                                PeerState::Failed(e) => (format!("⚠ {e}"), ui.visuals().warn_fg_color),
+                            };
+                            ui.label(RichText::new(txt).size(11.0).color(col));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Oublier").clicked() { self.core.forget_peer(&p.id) }
+                            if theme::secondary(ui, "Synchroniser").clicked() { let (c, pp) = (self.core.clone(), p.clone()); std::thread::spawn(move || c.sync_with(&pp)); }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let (mut send, mut receive) = (p.send, p.receive);
+                    let mut ch = false;
+                    ui.horizontal(|ui| { ui.add_space(34.0); ch |= theme::toggle(ui, &mut send).changed(); ui.label(format!("Envoyer mes morceaux à {}", p.name)); });
+                    ui.horizontal(|ui| { ui.add_space(34.0); ch |= theme::toggle(ui, &mut receive).changed(); ui.label("Recevoir ses morceaux"); });
+                    if ch { self.core.set_peer_exchange(&p.id, send, receive) }
+                });
             }
         });
-        if let Some(link) = self.pairing.clone() {
-            if self.core.pairing_key.lock().unwrap().is_none() { self.pairing = None } else {
-                ui.label("Dans MeloDyx sur ton téléphone : Réglages › Mes appareils › Scanner un QR code.");
-                if let Ok(code) = qrcode::QrCode::new(link.as_bytes()) {
-                    let img = code.render::<image::Luma<u8>>().min_dimensions(260, 260).build();
-                    let ci = egui::ColorImage::from_gray([img.width() as usize, img.height() as usize], img.as_raw());
-                    let tex = ui.ctx().load_texture("qr", ci, egui::TextureOptions::NEAREST);
-                    ui.image((tex.id(), egui::vec2(260.0, 260.0)));
+        ui.label(RichText::new("Playlists, favoris et historique sont toujours réunis ; les interrupteurs ne règlent que l'échange des fichiers.").size(11.0).weak());
+
+        theme::group(ui, "Jumeler un appareil", |g| {
+            g.full(|ui| {
+                ui.label("Dans MéloDyx sur ton téléphone : Réglages › Mes appareils › Scanner un QR code.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if theme::primary(ui, "Afficher mon QR code").clicked() { self.pairing = self.core.begin_pairing() }
+                    ui.add(egui::TextEdit::singleline(&mut self.pair_input).hint_text("ou colle un lien melodyx://jumeler…").desired_width(300.0).margin(egui::vec2(8.0, 5.0)));
+                    if theme::secondary(ui, "Jumeler").clicked() && !self.pair_input.is_empty() {
+                        let (c, l) = (self.core.clone(), std::mem::take(&mut self.pair_input));
+                        std::thread::spawn(move || match c.pair_with_link(&l) { Ok(p) => c.say(format!("Jumelé avec {}", p.name)), Err(e) => c.say(e) });
+                    }
+                });
+                if let Some(link) = self.pairing.clone() {
+                    if self.core.pairing_key.lock().unwrap().is_none() { self.pairing = None } else {
+                        ui.add_space(10.0);
+                        if let Ok(code) = qrcode::QrCode::new(link.as_bytes()) {
+                            let img = code.render::<image::Luma<u8>>().min_dimensions(240, 240).build();
+                            let ci = egui::ColorImage::from_gray([img.width() as usize, img.height() as usize], img.as_raw());
+                            let tex = ui.ctx().load_texture("qr", ci, egui::TextureOptions::NEAREST);
+                            egui::Frame::new().fill(Color32::WHITE).corner_radius(12).inner_margin(10).show(ui, |ui| { ui.image((tex.id(), egui::vec2(240.0, 240.0))); });
+                        }
+                        if ui.link("Copier le lien").clicked() { ui.ctx().copy_text(link) }
+                    }
                 }
-                if ui.button("Copier le lien").clicked() { ui.ctx().copy_text(link) }
-            }
-        }
+            });
+        });
         ui.add_space(10.0);
-        egui::CollapsingHeader::new("Journal").show(ui, |ui| { for l in self.core.log.lock().unwrap().iter() { ui.label(RichText::new(l).monospace().small()); } });
+        egui::CollapsingHeader::new(RichText::new("Journal").weak()).show(ui, |ui| { for l in self.core.log.lock().unwrap().iter() { ui.label(RichText::new(l).monospace().small()); } });
     }
 
     fn page_settings(&mut self, ui: &mut Ui) {
-        ui.heading(RichText::new("Réglages").size(26.0));
+        ui.label(theme::title("Réglages"));
         let mut s = self.core.settings.lock().unwrap().clone();
         let before = s.clone();
-        egui::Grid::new("reglages").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
-            ui.label("Format des téléchargements");
-            egui::ComboBox::from_id_salt("format").selected_text(s.format.label()).show_ui(ui, |ui| {
-                for f in [crate::downloads::Format::M4A, crate::downloads::Format::OPUS, crate::downloads::Format::MP3] { ui.selectable_value(&mut s.format, f, f.label()); }
-            });
-            ui.end_row();
-            ui.label("Téléchargements simultanés"); ui.add(egui::Slider::new(&mut s.parallel, 1..=6)); ui.end_row();
-            ui.label("Dossier de la musique");
-            ui.horizontal(|ui| {
-                ui.label(s.music_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default());
-                if ui.button("Changer…").clicked() && let Some(d) = rfd::FileDialog::new().pick_folder() { s.music_dir = Some(d) }
-            });
-            ui.end_row();
-            ui.label("Fondu enchaîné"); ui.add(egui::Slider::new(&mut s.crossfade, 0.0..=12.0).suffix(" s")); ui.end_row();
-            ui.label("Égaliseur de volume"); ui.checkbox(&mut s.normalize, "même niveau sonore pour tous les morceaux"); ui.end_row();
-            ui.label("Lecture automatique"); ui.checkbox(&mut s.autoplay, "titres dans le même esprit quand la file se termine (∞)"); ui.end_row();
-            ui.label("Paroles"); ui.checkbox(&mut s.lyrics, "LRCLIB (titre, artiste et durée envoyés)"); ui.end_row();
-            ui.label("Vitesse"); ui.add(egui::Slider::new(&mut s.speed, 0.5..=2.0).suffix("×")); ui.end_row();
-            ui.label("Égaliseur");
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut s.eq_on, "");
-                egui::ComboBox::from_id_salt("eq").selected_text(&s.eq_preset).show_ui(ui, |ui| {
-                    for p in ["FLAT", "BASS", "VOCAL", "ROCK", "ELECTRO", "POP", "JAZZ", "CLASSICAL", "CUSTOM"] { ui.selectable_value(&mut s.eq_preset, p.to_string(), p); }
+        theme::group(ui, "Téléchargements", |g| {
+            g.row("Format", "", |ui| {
+                egui::ComboBox::from_id_salt("format").selected_text(s.format.label()).width(240.0).show_ui(ui, |ui| {
+                    for f in [crate::downloads::Format::M4A, crate::downloads::Format::OPUS, crate::downloads::Format::MP3] { ui.selectable_value(&mut s.format, f, f.label()); }
                 });
             });
-            ui.end_row();
-            if s.eq_preset == "CUSTOM" {
-                ui.label("");
-                ui.horizontal(|ui| { for g in s.eq_custom.iter_mut() { ui.add(egui::Slider::new(g, -12.0..=12.0).vertical()); } });
-                ui.end_row();
-            }
-            ui.label("Renfort des basses"); ui.add(egui::Slider::new(&mut s.bass, 0.0..=12.0).suffix(" dB")); ui.end_row();
-            ui.label("Sauvegarde"); ui.checkbox(&mut s.auto_backup, "une par jour (les 7 dernières gardées)"); ui.end_row();
-            ui.label("DomoTech"); ui.checkbox(&mut s.domotech, "envoyer mes statistiques d'écoute à DomoTech sur cet ordinateur"); ui.end_row();
+            g.row("Téléchargements simultanés", "", |ui| { ui.add(egui::Slider::new(&mut s.parallel, 1..=6)); });
+            g.row("Dossier de la musique", &s.music_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default(), |ui| {
+                if ui.button("Changer…").clicked() && let Some(d) = rfd::FileDialog::new().pick_folder() { s.music_dir = Some(d) }
+            });
         });
+        theme::group(ui, "Lecture", |g| {
+            g.row("Fondu enchaîné", "", |ui| { ui.add(egui::Slider::new(&mut s.crossfade, 0.0..=12.0).suffix(" s")); });
+            g.row("Vitesse", "", |ui| { ui.add(egui::Slider::new(&mut s.speed, 0.5..=2.0).suffix("×")); });
+            g.toggle("Égaliseur de volume", "même niveau sonore pour tous les morceaux", &mut s.normalize);
+            g.toggle("Lecture automatique", "titres dans le même esprit quand la file se termine", &mut s.autoplay);
+            g.toggle("Paroles", "LRCLIB (titre, artiste et durée envoyés)", &mut s.lyrics);
+        });
+        theme::group(ui, "Son", |g| {
+            g.row("Égaliseur", "", |ui| {
+                egui::ComboBox::from_id_salt("eq").selected_text(&s.eq_preset).width(130.0).show_ui(ui, |ui| {
+                    for p in ["FLAT", "BASS", "VOCAL", "ROCK", "ELECTRO", "POP", "JAZZ", "CLASSICAL", "CUSTOM"] { ui.selectable_value(&mut s.eq_preset, p.to_string(), p); }
+                });
+                theme::toggle(ui, &mut s.eq_on);
+            });
+            if s.eq_preset == "CUSTOM" {
+                g.full(|ui| { ui.horizontal(|ui| { for gain in s.eq_custom.iter_mut() { ui.add(egui::Slider::new(gain, -12.0..=12.0).vertical()); } }); });
+            }
+            g.row("Renfort des basses", "", |ui| { ui.add(egui::Slider::new(&mut s.bass, 0.0..=12.0).suffix(" dB")); });
+        });
+        theme::group(ui, "Sauvegarde et statistiques", |g| {
+            g.toggle("Sauvegarde automatique", "une par jour, les 7 dernières gardées", &mut s.auto_backup);
+            g.toggle("DomoTech", "envoyer mes statistiques d'écoute à DomoTech sur cet ordinateur", &mut s.domotech);
+            g.full(|ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Exporter…").clicked() && let Some(p) = rfd::FileDialog::new().set_file_name(format!("MeloDyx-Ordinateur-{}.json", chrono::Local::now().format("%Y-%m-%d"))).save_file() {
+                        let _ = std::fs::write(p, serde_json::to_vec(&self.core.export().to_json()).unwrap_or_default());
+                    }
+                    for (label, merge) in [("Fusionner…", true), ("Restaurer…", false)] {
+                        if ui.button(label).clicked() && let Some(p) = rfd::FileDialog::new().add_filter("Sauvegarde MeloDyx", &["json"]).pick_file() {
+                            match std::fs::read(&p).map_err(anyhow::Error::from).and_then(|d| crate::merge::Backup::parse(&d)) {
+                                Ok(b) => { let me = self.core.me(); self.core.lib.lock().unwrap().import(&b, merge, Some(me)); self.core.say(format!("{} playlists, {} écoutes", b.playlists.len(), b.listens.len())) }
+                                Err(e) => self.core.say(e.to_string()),
+                            }
+                        }
+                    }
+                });
+                ui.label(RichText::new("Les sauvegardes de MéloDyx Android et iPhone sont lues aussi. « Fusionner » réunit tout sans rien perdre.").size(11.0).weak());
+            });
+        });
+        theme::group(ui, "Historique d'écoute", |g| {
+            g.full(|ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Effacer la dernière heure").clicked() { let n = self.core.lib.lock().unwrap().clear_history(now_ms() - 3_600_000); self.core.say(format!("{n} écoute(s) effacée(s)")) }
+                    if ui.add(egui::Button::new(RichText::new("Tout effacer").color(ui.visuals().error_fg_color))).clicked() { self.core.lib.lock().unwrap().clear_history(0); }
+                });
+            });
+        });
+        ui.add_space(20.0);
         if s.music_dir != before.music_dir && let Some(d) = &s.music_dir {
             let mut lib = self.core.lib.lock().unwrap();
             lib.music_dir = d.clone();
@@ -962,32 +1004,10 @@ impl App {
         }
         let changed = serde_json::to_string(&s).ok() != serde_json::to_string(&before).ok();
         if changed { *self.core.settings.lock().unwrap() = s; self.core.save_settings(); }
-        ui.add_space(14.0);
-        ui.heading("Sauvegarde");
-        ui.horizontal(|ui| {
-            if ui.button("Exporter une sauvegarde…").clicked() && let Some(p) = rfd::FileDialog::new().set_file_name(format!("MeloDyx-Ordinateur-{}.json", chrono::Local::now().format("%Y-%m-%d"))).save_file() {
-                let _ = std::fs::write(p, serde_json::to_vec(&self.core.export().to_json()).unwrap_or_default());
-            }
-            for (label, merge) in [("Fusionner une sauvegarde…", true), ("Restaurer une sauvegarde…", false)] {
-                if ui.button(label).clicked() && let Some(p) = rfd::FileDialog::new().add_filter("Sauvegarde MeloDyx", &["json"]).pick_file() {
-                    match std::fs::read(&p).map_err(anyhow::Error::from).and_then(|d| crate::merge::Backup::parse(&d)) {
-                        Ok(b) => { let me = self.core.me(); self.core.lib.lock().unwrap().import(&b, merge, Some(me)); self.core.say(format!("{} playlists, {} écoutes", b.playlists.len(), b.listens.len())) }
-                        Err(e) => self.core.say(e.to_string()),
-                    }
-                }
-            }
-        });
-        ui.label(RichText::new("Les sauvegardes de MeloDyx Android et iPhone sont lues aussi. « Fusionner » réunit tout sans rien perdre.").weak());
-        ui.add_space(14.0);
-        ui.heading("Historique");
-        ui.horizontal(|ui| {
-            if ui.button("Effacer la dernière heure").clicked() { let n = self.core.lib.lock().unwrap().clear_history(now_ms() - 3_600_000); self.core.say(format!("{n} écoute(s) effacée(s)")) }
-            if ui.button("Tout effacer").clicked() { self.core.lib.lock().unwrap().clear_history(0); }
-        });
     }
 
     fn page_recap(&mut self, ui: &mut Ui) {
-        ui.heading(RichText::new("Ton récap").size(26.0));
+        ui.label(theme::title("Ton récap"));
         ui.horizontal(|ui| { for (i, l) in ["7 jours", "Ce mois-ci", "Cette année", "Toujours"].iter().enumerate() { if ui.selectable_label(self.recap_period == i, *l).clicked() { self.recap_period = i } } });
         use chrono::Datelike;
         let now = chrono::Local::now();
@@ -1002,22 +1022,22 @@ impl App {
             for (v, l) in [(format!("{} h {:02}", r.minutes / 60, r.minutes % 60), "temps d'écoute"), (r.listens.to_string(), "écoutes"), (r.days.to_string(), "jours"),
                            (format!("{} j", r.streak), "série record"), (r.tracks.to_string(), "titres différents")] {
                 egui::Frame::new().fill(ACCENT.gamma_multiply(0.12)).corner_radius(10).inner_margin(12).show(ui, |ui| {
-                    ui.vertical(|ui| { ui.label(RichText::new(v).size(22.0).strong()); ui.label(RichText::new(l).weak()); });
+                    ui.vertical(|ui| { ui.label(RichText::new(v).size(22.0).strong().variation(*b"wght", 590.0)); ui.label(RichText::new(l).weak()); });
                 });
             }
         });
         ui.columns(2, |c| {
-            c[0].heading("Artistes préférés");
+            c[0].label(theme::section("Artistes préférés"));
             for (i, (a, n, m)) in r.artists.iter().enumerate() { c[0].label(format!("{}. {a} — {n} écoutes, {m} min", i + 1)); }
-            c[1].heading("Titres préférés");
+            c[1].label(theme::section("Titres préférés"));
             for (i, (t, a, n)) in r.titles.iter().enumerate().take(10) { c[1].label(format!("{}. {t} — {a} ({n})", i + 1)); }
         });
-        if !r.new_artists.is_empty() { ui.heading("Découvertes"); ui.label(r.new_artists.join(", ")); }
-        ui.heading("Mois par mois");
+        if !r.new_artists.is_empty() { ui.label(theme::section("Découvertes")); ui.label(r.new_artists.join(", ")); }
+        ui.label(theme::section("Mois par mois"));
         bars(ui, &r.months.iter().map(|(l, n)| (l.clone(), *n as f32)).collect::<Vec<_>>());
-        ui.heading("Heures d'écoute");
+        ui.label(theme::section("Heures d'écoute"));
         bars(ui, &r.hours.iter().enumerate().map(|(h, n)| (format!("{h}"), *n as f32)).collect::<Vec<_>>());
-        ui.heading("Jours de la semaine");
+        ui.label(theme::section("Jours de la semaine"));
         bars(ui, &["lun", "mar", "mer", "jeu", "ven", "sam", "dim"].iter().zip(r.weekdays).map(|(d, n)| (d.to_string(), n as f32)).collect::<Vec<_>>());
     }
 
@@ -1025,58 +1045,99 @@ impl App {
 
     fn player_bar(&mut self, ui: &mut Ui) {
         let cur = self.player.current().cloned();
-        ui.horizontal(|ui| {
-            ui.set_min_height(64.0);
-            if let Some(c) = &cur {
-                self.cover(ui, &c.song, 52.0);
-                ui.vertical(|ui| {
-                    ui.set_width(240.0);
-                    let local = self.core.lib.lock().unwrap().track(&c.song.id).map(|t| self.core.lib.lock().unwrap().display(t));
-                    ui.add(egui::Label::new(RichText::new(local.as_ref().map(|t| t.title.clone()).unwrap_or(c.song.title.clone())).strong()).truncate());
-                    let artist = local.as_ref().map(|t| t.artist.clone()).unwrap_or(c.song.artist.clone());
-                    let sub = if self.player.loading { "Chargement…".to_string() } else { self.player.error.clone().unwrap_or(artist) };
-                    if ui.add(egui::Label::new(RichText::new(sub).weak()).truncate().sense(egui::Sense::click())).clicked() && !c.song.artist_id.is_empty() { self.go(Page::Artist(c.song.artist_id.clone())) }
-                });
-                let fav = self.core.lib.lock().unwrap().is_favorite(&c.song.id);
-                if ui.button(RichText::new(if fav { "♥" } else { "♡" }).color(ACCENT).size(18.0)).clicked() { self.core.lib.lock().unwrap().toggle_favorite(&c.song); }
-            }
-            ui.separator();
-            if ui.button(RichText::new("🔀").color(if self.player.shuffle { ACCENT } else { ui.visuals().weak_text_color() })).clicked() { self.player.toggle_shuffle() }
-            if ui.button(RichText::new("⏮").size(18.0)).clicked() {
+        let ink = ui.visuals().strong_text_color();
+        let weak = ui.visuals().weak_text_color();
+        let total = ui.available_width();
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let start = ui.cursor().left();
+            if theme::icon_button(ui, "🔀", 13.0, if self.player.shuffle { ACCENT } else { weak }).on_hover_text("Aléatoire").clicked() { self.player.toggle_shuffle() }
+            if theme::icon_button(ui, "⏮", 18.0, ink).clicked() {
                 if self.player.position() > 3.0 || self.player.index == 0 { self.player.seek(0.0) } else { self.pending_load = Some((self.player.index - 1, true, 0.0)) }
             }
             let playing = self.player.playing;
-            if ui.add(egui::Button::new(RichText::new(if playing { "⏸" } else { "▶" }).size(22.0).color(Color32::WHITE)).fill(ACCENT).min_size(egui::vec2(44.0, 36.0))).clicked() {
+            if theme::icon_button(ui, if playing { "⏸" } else { "▶" }, 26.0, ink).clicked() {
                 if playing { self.player.pause() } else if self.player.needs_load() { self.pending_load = Some((self.player.index, true, self.player.restore_position())) } else { self.player.play() }
             }
-            if ui.button(RichText::new("⏭").size(18.0)).clicked() && self.player.index + 1 < self.player.queue.len() { self.pending_load = Some((self.player.index + 1, true, 0.0)) }
-            let rep = match self.player.repeat { Repeat::Off => "🔁", Repeat::All => "🔁", Repeat::One => "🔂" };
-            if ui.button(RichText::new(rep).color(if self.player.repeat == Repeat::Off { ui.visuals().weak_text_color() } else { ACCENT })).clicked() {
+            if theme::icon_button(ui, "⏭", 18.0, ink).clicked() && self.player.index + 1 < self.player.queue.len() { self.pending_load = Some((self.player.index + 1, true, 0.0)) }
+            let rep = if self.player.repeat == Repeat::One { "🔂" } else { "🔁" };
+            if theme::icon_button(ui, rep, 13.0, if self.player.repeat == Repeat::Off { weak } else { ACCENT }).on_hover_text("Répéter").clicked() {
                 self.player.repeat = match self.player.repeat { Repeat::Off => Repeat::All, Repeat::All => Repeat::One, Repeat::One => Repeat::Off };
             }
-            let pos = self.player.position();
-            let dur = self.player.duration.max(1.0);
-            ui.label(RichText::new(format_duration(pos as i64).to_string()).monospace().small());
-            let mut p = pos as f32;
-            let w = (ui.available_width() - 330.0).max(120.0);
-            ui.spacing_mut().slider_width = w;
-            let r = ui.add(egui::Slider::new(&mut p, 0.0..=dur as f32).show_value(false));
-            if r.drag_stopped() || (r.changed() && !r.dragged()) { self.player.seek(p as f64) }
-            ui.label(RichText::new(format_duration(dur as i64)).monospace().small());
-            ui.menu_button("🌙", |ui| {
-                for m in [15u64, 30, 45, 60] { if ui.button(format!("{m} minutes")).clicked() { self.player.sleep_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(m * 60)); ui.close() } }
-                if ui.button("Fin du morceau").clicked() { self.player.sleep_end_of_track = true; ui.close() }
-                if ui.button("Annuler").clicked() { self.player.sleep_at = None; self.player.sleep_end_of_track = false; ui.close() }
+            let used = ui.cursor().left() - start;
+            let right_w = 110.0;
+            let lcd_w = (total - 2.0 * used.max(right_w) - 32.0).clamp(300.0, 640.0);
+            ui.add_space(((total - used - lcd_w - right_w) / 2.0).max(8.0));
+
+            // « Écran » central : pochette, titre, artiste, progression
+            let lcd = if ui.visuals().dark_mode { Color32::from_rgb(44, 44, 47) } else { Color32::from_rgb(244, 244, 246) };
+            egui::Frame::new().fill(lcd).stroke(theme::hairline(ui)).corner_radius(8).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
+                ui.set_width(lcd_w - 8.0);
+                ui.set_height(46.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    match &cur {
+                        Some(c) => self.cover(ui, &c.song, 46.0),
+                        None => {
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(46.0, 46.0), egui::Sense::hover());
+                            ui.painter().rect_filled(r, 5, ACCENT.gamma_multiply(0.15));
+                            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "♪", egui::FontId::proportional(20.0), ACCENT);
+                        }
+                    }
+                    let fav = cur.as_ref().is_some_and(|c| self.core.lib.lock().unwrap().is_favorite(&c.song.id));
+                    let inner = ui.available_width() - 34.0;
+                    ui.allocate_ui(egui::vec2(inner, 46.0), |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            match &cur {
+                                Some(c) => {
+                                    let local = self.core.lib.lock().unwrap().track(&c.song.id).map(|t| self.core.lib.lock().unwrap().display(t));
+                                    ui.add(egui::Label::new(theme::semibold(local.as_ref().map(|t| t.title.clone()).unwrap_or(c.song.title.clone())).size(12.0)).truncate());
+                                    let artist = local.as_ref().map(|t| t.artist.clone()).unwrap_or(c.song.artist.clone());
+                                    let sub = if self.player.loading { "Chargement…".to_string() } else { self.player.error.clone().unwrap_or(artist) };
+                                    if ui.add(egui::Label::new(RichText::new(sub).size(11.0).color(weak)).truncate().sense(egui::Sense::click())).clicked() && !c.song.artist_id.is_empty() {
+                                        self.go(Page::Artist(c.song.artist_id.clone()))
+                                    }
+                                }
+                                None => { ui.add_space(6.0); ui.label(theme::semibold("MéloDyx").size(12.0).color(weak)); ui.label(RichText::new("Choisis un titre à écouter").size(11.0).color(weak)); }
+                            }
+                            let pos = self.player.position();
+                            let dur = self.player.duration.max(1.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(RichText::new(format_duration(pos as i64).to_string()).size(10.0).color(weak));
+                                let mut p = pos as f32;
+                                ui.spacing_mut().slider_width = (ui.available_width() - 40.0).max(60.0);
+                                ui.spacing_mut().slider_rail_height = 3.0;
+                                ui.spacing_mut().interact_size.y = 12.0;
+                                let r = ui.add(egui::Slider::new(&mut p, 0.0..=dur as f32).show_value(false).handle_shape(egui::style::HandleShape::Circle));
+                                if r.drag_stopped() || (r.changed() && !r.dragged()) { self.player.seek(p as f64) }
+                                ui.label(RichText::new(format!("-{}", format_duration((dur - pos).max(0.0) as i64))).size(10.0).color(weak));
+                            });
+                        });
+                    });
+                    if let Some(c) = &cur && theme::icon_button(ui, if fav { "♥" } else { "♡" }, 14.0, ACCENT).clicked() { self.core.lib.lock().unwrap().toggle_favorite(&c.song); }
+                });
             });
-            if ui.selectable_label(self.side == Side::Lyrics, "💬").clicked() { self.side = if self.side == Side::Lyrics { Side::None } else { Side::Lyrics } }
-            if ui.selectable_label(self.side == Side::Queue, "☰").clicked() { self.side = if self.side == Side::Queue { Side::None } else { Side::Queue } }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                if theme::icon_button(ui, "☰", 15.0, if self.side == Side::Queue { ACCENT } else { weak }).on_hover_text("À suivre").clicked() { self.side = if self.side == Side::Queue { Side::None } else { Side::Queue } }
+                if theme::icon_button(ui, "💬", 14.0, if self.side == Side::Lyrics { ACCENT } else { weak }).on_hover_text("Paroles").clicked() { self.side = if self.side == Side::Lyrics { Side::None } else { Side::Lyrics } }
+                let asleep = self.player.sleep_at.is_some() || self.player.sleep_end_of_track;
+                ui.menu_button(RichText::new("🌙").size(14.0).color(if asleep { ACCENT } else { weak }), |ui| {
+                    for m in [15u64, 30, 45, 60] { if ui.button(format!("{m} minutes")).clicked() { self.player.sleep_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(m * 60)); ui.close() } }
+                    if ui.button("Fin du morceau").clicked() { self.player.sleep_end_of_track = true; ui.close() }
+                    if ui.button("Annuler").clicked() { self.player.sleep_at = None; self.player.sleep_end_of_track = false; ui.close() }
+                });
+            });
         });
     }
 
     fn side_panel(&mut self, ui: &mut Ui) {
         match self.side {
             Side::Queue => {
-                ui.horizontal(|ui| { ui.heading("À suivre"); if ui.small_button("Vider").clicked() { self.player.clear_up_next() } });
+                ui.horizontal(|ui| { ui.label(theme::section("À suivre")); if ui.small_button("Vider").clicked() { self.player.clear_up_next() } });
                 let next: Vec<_> = self.player.up_next().to_vec();
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for (k, q) in next.iter().enumerate() {
@@ -1141,33 +1202,50 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.drive_player();
         if self.player.playing || self.player.loading { ctx.request_repaint_after(std::time::Duration::from_millis(250)) }
-        egui::Panel::bottom("lecteur").show(ui, |ui| self.player_bar(ui));
-        egui::Panel::left("menu").resizable(false).exact_size(200.0).show(ui, |ui| {
-            ui.add_space(8.0);
-            ui.label(RichText::new("MéloDyx").size(22.0).strong().color(ACCENT));
-            ui.add_space(8.0);
-            let n_dl = self.core.downloads.snapshot().len();
-            let entries: Vec<(Page, String)> = vec![
-                (Page::Home, "🏠  Accueil".into()), (Page::Search, "🔍  Rechercher".into()), (Page::Songs, "🎵  Morceaux".into()),
-                (Page::Albums, "💿  Albums".into()), (Page::Artists, "🎤  Artistes".into()), (Page::Playlists, "📜  Playlists".into()),
-                (Page::Downloads, if n_dl > 0 { format!("⬇  Téléchargements ({n_dl})") } else { "⬇  Téléchargements".into() }),
-                (Page::Devices, "🔄  Mes appareils".into()), (Page::Recap, "📊  Récap".into()), (Page::Settings, "⚙  Réglages".into()),
-            ];
-            for (p, l) in entries {
-                if ui.selectable_label(self.page == p, RichText::new(l).size(15.0)).clicked() { self.history.clear(); self.page = p }
-            }
-            ui.add_space(10.0);
-            ui.separator();
-            let lists: Vec<(String, String)> = self.core.lib.lock().unwrap().playlists.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
-            egui::ScrollArea::vertical().id_salt("menu-pl").show(ui, |ui| {
-                for (id, name) in lists { if ui.selectable_label(self.page == Page::Playlist(id.clone()), name).clicked() { self.go(Page::Playlist(id)) } }
+        let mac = cfg!(target_os = "macos");
+        let panel_fill = ui.visuals().panel_fill;
+        egui::Panel::bottom("lecteur").exact_size(64.0)
+            .frame(egui::Frame::new().fill(panel_fill).stroke(theme::hairline(ui)).inner_margin(egui::Margin::symmetric(12, 0)))
+            .show(ui, |ui| self.player_bar(ui));
+        egui::Panel::left("menu").resizable(false).exact_size(220.0)
+            .frame(egui::Frame::new().fill(theme::sidebar_fill(ui)).inner_margin(egui::Margin { left: 10, right: 10, top: if mac { 40 } else { 12 }, bottom: 8 }))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let n_dl = self.core.downloads.snapshot().len();
+                let lists: Vec<(String, String, bool)> = self.core.lib.lock().unwrap().playlists.iter().map(|p| (p.id.clone(), p.name.clone(), p.is_smart())).collect();
+                egui::ScrollArea::vertical().id_salt("menu").auto_shrink([false; 2]).show(ui, |ui| {
+                    let nav = |ui: &mut Ui, app: &mut App, p: Page, icon: &str, label: &str, badge: Option<String>| {
+                        if theme::sidebar_item(ui, icon, label, badge, app.page == p).clicked() { app.history.clear(); app.page = p }
+                    };
+                    nav(ui, self, Page::Home, "🏠", "Accueil", None);
+                    nav(ui, self, Page::Search, "🔍", "Rechercher", None);
+                    nav(ui, self, Page::Recap, "📊", "Récap", None);
+                    theme::sidebar_header(ui, "Bibliothèque");
+                    nav(ui, self, Page::Songs, "🎵", "Morceaux", None);
+                    nav(ui, self, Page::Albums, "💿", "Albums", None);
+                    nav(ui, self, Page::Artists, "🎤", "Artistes", None);
+                    nav(ui, self, Page::Playlists, "📜", "Toutes les playlists", None);
+                    nav(ui, self, Page::Downloads, "⬇", "Téléchargements", (n_dl > 0).then(|| n_dl.to_string()));
+                    theme::sidebar_header(ui, "Appareils");
+                    nav(ui, self, Page::Devices, "🔄", "Mes appareils", None);
+                    nav(ui, self, Page::Settings, "⚙", "Réglages", None);
+                    if !lists.is_empty() {
+                        theme::sidebar_header(ui, "Playlists");
+                        for (id, name, smart) in lists {
+                            if theme::sidebar_item(ui, if smart { "🪄" } else { "♫" }, &name, None, self.page == Page::Playlist(id.clone())).clicked() { self.go(Page::Playlist(id)) }
+                        }
+                    }
+                });
             });
-        });
         if self.side != Side::None {
-            egui::Panel::right("cote").default_size(320.0).show(ui, |ui| self.side_panel(ui));
+            egui::Panel::right("cote").default_size(320.0)
+                .frame(egui::Frame::new().fill(theme::sidebar_fill(ui)).inner_margin(egui::Margin { left: 14, right: 14, top: if mac { 34 } else { 12 }, bottom: 8 }))
+                .show(ui, |ui| self.side_panel(ui));
         }
-        egui::CentralPanel::default().show(ui, |ui| {
-            if !self.history.is_empty() && ui.button("← Retour").clicked() { self.page = self.history.pop().unwrap() }
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(panel_fill).inner_margin(egui::Margin { left: 28, right: 20, top: if mac { 30 } else { 14 }, bottom: 0 })).show(ui, |ui| {
+            if !self.history.is_empty() {
+                if ui.add(egui::Button::new(theme::semibold("‹ Retour").color(ACCENT)).frame(false)).clicked() { self.page = self.history.pop().unwrap() }
+            }
             let page = self.page.clone();
             egui::ScrollArea::vertical().id_salt(format!("{page:?}")).auto_shrink([false; 2]).show(ui, |ui| match page {
                 Page::Home => self.page_home(ui),
@@ -1224,10 +1302,16 @@ impl eframe::App for App {
         if let Some((t, at)) = toast {
             if at.elapsed().as_secs() < 4 {
                 egui::Area::new(egui::Id::new("toast")).anchor(egui::Align2::CENTER_TOP, [0.0, 12.0]).show(&ctx, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| { ui.label(RichText::new(t).strong()); });
+                    egui::Frame::popup(ui.style()).show(ui, |ui| { ui.label(RichText::new(t).strong().variation(*b"wght", 590.0)); });
                 });
                 ctx.request_repaint_after(std::time::Duration::from_millis(500));
             } else { *self.core.toast.lock().unwrap() = None }
+        }
+        if cfg!(target_os = "macos") {
+            let w = ctx.content_rect().width();
+            let r = ui.interact(egui::Rect::from_min_size(egui::pos2(80.0, 0.0), egui::vec2(w - 80.0, 26.0)), ui.id().with("deplacer"), egui::Sense::click_and_drag());
+            if r.drag_started() { ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag) }
+            if r.double_clicked() { let m = ctx.input(|i| i.viewport().maximized.unwrap_or(false)); ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!m)) }
         }
         let _ = &self.status;
         let _ = &self.selected;
