@@ -1,6 +1,6 @@
 [package]
 name = "melodyx"
-version = "1.0.7"
+version = "1.0.8"
 edition = "2024"
 
 [dependencies]
@@ -33,3 +33,4 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+egui_kittest = { version = "0.38.0", features = ["wgpu", "snapshot", "eframe"] }

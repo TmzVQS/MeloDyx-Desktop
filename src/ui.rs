@@ -1137,8 +1137,11 @@ impl App {
                             let dur = self.player.duration.max(1.0);
                             let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 12.0), egui::Sense::click_and_drag());
                             let font = egui::FontId::proportional(9.5);
-                            let left = ui.painter().layout_no_wrap(format_duration(pos as i64).to_string(), font.clone(), weak);
-                            let right = ui.painter().layout_no_wrap(format!("-{}", format_duration((dur - pos).max(0.0) as i64)), font, weak);
+                            // Compteur toujours lisible (0:00 au début, -0:00 à la fin) ; rien sans titre en cours
+                            let clock = |t: f64| { let t = t.max(0.0) as i64; if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, t % 3600 / 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) } };
+                            let (l, rt) = if cur.is_some() { (clock(pos), format!("-{}", clock(dur - pos))) } else { (String::new(), String::new()) };
+                            let left = ui.painter().layout_no_wrap(l, font.clone(), weak);
+                            let right = ui.painter().layout_no_wrap(rt, font, weak);
                             let track = egui::Rect::from_min_max(egui::pos2(rect.left() + 36.0, rect.center().y - 1.5), egui::pos2(rect.right() - 40.0, rect.center().y + 1.5));
                             let drag_at = r.interact_pointer_pos().map(|p| ((p.x - track.left()) / track.width()).clamp(0.0, 1.0));
                             let shown = if r.dragged() { drag_at.unwrap_or(0.0) } else { (pos / dur).clamp(0.0, 1.0) as f32 };
