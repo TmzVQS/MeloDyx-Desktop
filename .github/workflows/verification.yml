@@ -1,0 +1,26 @@
+# Vérification en conditions réelles sur Mac, Windows et Linux : installation des outils comme au premier
+# lancement, vrai téléchargement, conversion Opus → M4A (tags et pochette), décodage pour le lecteur,
+# titre soumis à une limite d'âge. Lancée à la main (YouTube peut refuser les machines des centres de données).
+name: Vérification en direct
+on:
+  workflow_dispatch:
+jobs:
+  live:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Dépendances Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libgtk-3-dev libxkbcommon-dev libwayland-dev
+      - name: Tests en direct
+        env:
+          MELO_LIVE: "1"
+        run: cargo test --lib -- --ignored --nocapture --test-threads 1

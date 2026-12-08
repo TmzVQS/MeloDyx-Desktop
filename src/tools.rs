@@ -102,7 +102,8 @@ impl Tools {
         // conversion interrompue ne laisse jamais un M4A tronqué qui passerait pour prêt
         let tmp = dest.with_extension(format!("{}.part", crate::model::new_id()));
         let ok = command(self.ffmpeg()).args(["-v", "error", "-y", "-i"]).arg(src)
-            .args(["-map", "0:a", "-map", "0:v?", "-c:a", "aac", "-b:a", "192k", "-c:v", "copy", "-disposition:v", "attached_pic", "-movflags", "+faststart", "-f", "ipod"])
+            // Les tags d'un Opus sont rangés sur le flux audio : on les recopie dans le M4A (sinon titre et artiste perdus)
+            .args(["-map", "0:a", "-map", "0:v?", "-map_metadata", "0", "-map_metadata", "0:s:a:0", "-c:a", "aac", "-b:a", "192k", "-c:v", "copy", "-disposition:v", "attached_pic", "-movflags", "+faststart", "-f", "ipod"])
             .arg(&tmp).status().is_ok_and(|s| s.success()) && std::fs::rename(&tmp, dest).is_ok();
         if !ok { let _ = std::fs::remove_file(&tmp); }
         ok

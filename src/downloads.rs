@@ -182,13 +182,51 @@ pub fn is_age_restricted(err: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Les outils de l'appli, installés comme au premier lancement s'ils manquent (vrai installeur).
+    fn outils() -> Tools {
+        let dir = directories::ProjectDirs::from("io.github", "tmzvqs", "MeloDyx").unwrap().data_dir().join("outils");
+        let _ = std::fs::create_dir_all(&dir);
+        let tools = Tools::new(dir);
+        if !tools.ready() { tools.ensure(&|m| println!("{m}")).expect("installation des outils") }
+        assert!(tools.ready());
+        tools
+    }
+
+    /// Ce que fait la synchro vers l'iPhone et le lecteur : Opus → M4A (pochette gardée) et Opus → WAV.
+    #[test]
+    #[ignore]
+    fn conversions_opus() {
+        let tools = outils();
+        let tmp = std::env::temp_dir().join("melodyx-test-opus");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let d = Downloads::new();
+        let song = Song { id: "wU26xVT_vBU".into(), title: "One More Time (Radio Edit)".into(), artist: "Daft Punk".into(), dur: 320, ..Default::default() };
+        let t = d.run(&tools, &song, Format::OPUS, &tmp, &tmp.join("travail")).expect("téléchargement Opus");
+        let src = tmp.join(&t.file_name);
+        assert!(t.file_name.ends_with(".opus"));
+        let m4a = tmp.join("sortie.m4a");
+        assert!(tools.convert_to_m4a(&src, &m4a), "Opus → M4A");
+        let tags = crate::library::read_tags(&m4a);
+        println!("M4A {} octets, {} s, « {} »", tags.size_bytes, tags.duration_sec, tags.title);
+        assert!(tags.size_bytes > 1_000_000 && (tags.duration_sec - 320).abs() <= 5);
+        assert_eq!(tags.title, "One More Time (Radio Edit)", "titre gardé");
+        assert_eq!(tags.artist, "Daft Punk", "artiste gardé");
+        assert!(crate::library::embedded_cover(&m4a).is_some(), "pochette gardée");
+        let wav = tmp.join("ecoute.wav");
+        assert!(tools.decode_to_wav(&src, &wav), "Opus → WAV");
+        assert!(std::fs::metadata(&wav).unwrap().len() > 10_000_000);
+        assert!(tools.loudness(&src).is_some(), "mesure du volume");
+        // Lisible par le lecteur de l'appli (rodio) : le WAV décodé s'ouvre
+        let f = std::io::BufReader::new(std::fs::File::open(&wav).unwrap());
+        assert!(rodio::Decoder::new(f).is_ok(), "WAV lisible par rodio");
+    }
+
     /// Téléchargement réel (MELO_LIVE=1 cargo test telechargement -- --ignored) avec les outils installés par l'appli.
     #[test]
     #[ignore]
     fn telechargement() {
-        let dir = directories::ProjectDirs::from("io.github", "tmzvqs", "MeloDyx").unwrap().data_dir().join("outils");
-        let tools = Tools::new(dir);
-        assert!(tools.ready(), "lancer l'appli une fois pour installer les outils");
+        let tools = outils();
         let tmp = std::env::temp_dir().join("melodyx-test-dl");
         let _ = std::fs::create_dir_all(&tmp);
         let d = Downloads::new();
@@ -206,9 +244,7 @@ mod tests {
     fn limite_d_age() {
         assert!(is_age_restricted("ERROR: [youtube] x: Sign in to confirm your age. This video may be inappropriate for some users."));
         assert!(!is_age_restricted("ERROR: [youtube] x: Sign in to confirm you're not a bot"));
-        let dir = directories::ProjectDirs::from("io.github", "tmzvqs", "MeloDyx").unwrap().data_dir().join("outils");
-        let tools = Tools::new(dir);
-        assert!(tools.ready(), "lancer l'appli une fois pour installer les outils");
+        let tools = outils();
         let tmp = std::env::temp_dir().join("melodyx-test-age");
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::create_dir_all(&tmp);

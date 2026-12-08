@@ -439,7 +439,9 @@ impl SyncHost for HostRef {
         if accept.is_empty() || accept.iter().any(|a| a == &ext) { return Some(path) }
         // L'autre ne lit pas ce format (iPhone et Opus) : conversion en M4A, gardée en cache
         if accept.iter().any(|a| a == "m4a") {
-            let cache = self.0.data_dir.join("conversions");
+            // « v2 » : les copies d'avant n'avaient ni titre ni artiste (tags d'Opus non recopiés) : on les oublie
+            let _ = std::fs::remove_dir_all(self.0.data_dir.join("conversions"));
+            let cache = self.0.data_dir.join("conversions-v2");
             let _ = std::fs::create_dir_all(&cache);
             let out = cache.join(format!("{}.m4a", path.file_stem()?.to_string_lossy()));
             if out.exists() { return Some(out) }
