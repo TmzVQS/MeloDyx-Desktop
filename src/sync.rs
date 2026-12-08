@@ -58,7 +58,7 @@ pub fn open(sealed: &[u8], key: &[u8]) -> anyhow::Result<Vec<u8>> {
 }
 
 /// Un appareil jumelé.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Peer {
     pub id: String,
@@ -74,6 +74,21 @@ pub struct Peer {
     pub port: Option<u16>,
     #[serde(default)]
     pub last_sync: Option<i64>,
+    /// Envoyer mes morceaux à cet appareil.
+    #[serde(default = "yes")]
+    pub send: bool,
+    /// Recevoir les morceaux de cet appareil.
+    #[serde(default = "yes")]
+    pub receive: bool,
+}
+
+fn yes() -> bool { true }
+
+impl Default for Peer {
+    fn default() -> Self {
+        Peer { id: String::new(), name: String::new(), platform: String::new(), key: String::new(), host: None, ip: None, port: None,
+               last_sync: None, send: true, receive: true }
+    }
 }
 
 impl Peer {
@@ -193,7 +208,10 @@ fn handle(host: &dyn SyncHost, mut req: tiny_http::Request) {
     let path = percent_decode(&path);
     let device = header(&req, "X-Melo-Device").unwrap_or_default();
     let pairing = path == "/v1/jumeler";
-    let key = if pairing { host.pairing_key() } else { host.peers().into_iter().find(|p| p.id == device).map(|p| p.key_bytes()) };
+    let caller = host.peers().into_iter().find(|p| p.id == device);
+    let key = if pairing { host.pairing_key() } else { caller.as_ref().map(|p| p.key_bytes()) };
+    // Réglages de cet appareil pour l'appelant : lui envoyer mes morceaux ? recevoir les siens ?
+    let (send_to, receive_from) = caller.as_ref().map(|p| (p.send, p.receive)).unwrap_or((true, true));
 
     // Corps (gros fichiers dans un fichier temporaire)
     let len = req.body_length().unwrap_or(0);
@@ -257,20 +275,24 @@ fn handle(host: &dyn SyncHost, mut req: tiny_http::Request) {
             host.log(format!("Synchronisé avec {}", theirs.device.map(|d| d.name).unwrap_or_else(|| "un appareil".into())));
             reply(req, 200, sealed(&serde_json::to_vec(&merged.to_json()).unwrap()), "application/x-melodyx")
         }
-        ("GET", "/v1/morceaux") => reply(req, 200, sealed(&serde_json::to_vec(&host.manifest()).unwrap()), "application/x-melodyx"),
+        ("GET", "/v1/morceaux") => {
+            let list = if send_to { host.manifest() } else { Vec::new() };
+            reply(req, 200, sealed(&serde_json::to_vec(&list).unwrap()), "application/x-melodyx")
+        }
         ("POST", "/v1/souhaits") => {
             let Some(theirs) = open(&body, &key).ok().and_then(|d| serde_json::from_slice::<Vec<TrackInfo>>(&d).ok()) else { return reply(req, 400, vec![], "text/plain") };
-            let ids: Vec<String> = host.wanted(&theirs).into_iter().map(|t| t.id).collect();
+            let ids: Vec<String> = if receive_from { host.wanted(&theirs).into_iter().map(|t| t.id).collect() } else { Vec::new() };
             reply(req, 200, sealed(&serde_json::to_vec(&ids).unwrap()), "application/x-melodyx")
         }
         ("POST", "/v1/telecharger") => {
             let Some(songs) = open(&body, &key).ok().and_then(|d| serde_json::from_slice::<Vec<Song>>(&d).ok()) else { return reply(req, 400, vec![], "text/plain") };
-            let n = songs.len();
-            host.fetch_for_peer(songs);
+            let n = if send_to { songs.len() } else { 0 };
+            if send_to { host.fetch_for_peer(songs) }
             reply(req, 200, sealed(&serde_json::to_vec(&serde_json::json!({"enFile": n})).unwrap()), "application/x-melodyx")
         }
         ("GET", p) if p.starts_with("/v1/morceaux/") => {
             let id = &p["/v1/morceaux/".len()..];
+            if !send_to { return reply(req, 403, b"Envoi coupe".to_vec(), "text/plain") }
             let accept: Vec<String> = q("formats").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect();
             let Some(file) = host.file(id, &accept) else { return reply(req, 404, b"Absent".to_vec(), "text/plain") };
             let Ok(f) = std::fs::File::open(&file) else { return reply(req, 404, vec![], "text/plain") };
@@ -294,7 +316,7 @@ fn handle(host: &dyn SyncHost, mut req: tiny_http::Request) {
                     p
                 }
             };
-            let ok = host.receive(&info, &file);
+            let ok = receive_from && host.receive(&info, &file);
             let _ = std::fs::remove_file(&file);
             reply(req, if ok { 201 } else { 409 }, vec![], "text/plain")
         }
@@ -389,7 +411,7 @@ pub fn sync(host: &dyn SyncHost, peer: &Peer, playable: &[&str], progress: &dyn 
 
     let (data, _) = request(peer, &me.id, &key, "GET", "/v1/morceaux", &[], &[], 30)?;
     let theirs: Vec<TrackInfo> = serde_json::from_slice(&open(&data, &key).map_err(bad)?).map_err(|e| SyncError::Bad(e.to_string()))?;
-    let wanted = host.wanted(&theirs);
+    let wanted = if peer.receive { host.wanted(&theirs) } else { Vec::new() };
     for (i, t) in wanted.iter().enumerate() {
         progress(format!("Réception {}/{} : {}", i + 1, wanted.len(), t.title));
         let target = format!("/v1/morceaux/{}?formats={}", url_path(&t.id), playable.join(","));
@@ -410,7 +432,7 @@ pub fn sync(host: &dyn SyncHost, peer: &Peer, playable: &[&str], progress: &dyn 
         }
     }
 
-    let manifest = host.manifest();
+    let manifest = if peer.send { host.manifest() } else { Vec::new() };
     let body = seal(&serde_json::to_vec(&manifest).unwrap(), &key).map_err(bad)?;
     let (data, _) = request(peer, &me.id, &key, "POST", "/v1/souhaits", &body, &[], 60)?;
     let want: Vec<String> = serde_json::from_slice(&open(&data, &key).map_err(bad)?).unwrap_or_default();
@@ -436,8 +458,47 @@ fn url_path(s: &str) -> String {
 }
 
 /// Ce qu'un appareil veut recevoir parmi les morceaux d'un autre.
-pub fn wanted(scope: &str, mine: &std::collections::HashSet<String>, theirs: &[TrackInfo], playlists: &[Playlist], can_play: impl Fn(&str) -> bool) -> Vec<TrackInfo> {
-    let missing = theirs.iter().filter(|t| !mine.contains(&t.id) && can_play(&t.ext));
+/// Les morceaux d'un appareil reconnus par leur contenu (titre, artiste, durée à 3 s près) : un même son
+/// n'a pas toujours le même identifiant d'un appareil à l'autre (fichiers importés, autre vidéo YouTube).
+#[derive(Default)]
+pub struct SongIndex(std::collections::HashMap<String, Vec<i64>>);
+
+pub fn norm(s: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0;
+    for c in s.to_lowercase().chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = (depth - 1).max(0),
+            _ if depth > 0 => {}
+            c if c.is_alphanumeric() => out.push(fold(c)),
+            _ => if !out.ends_with(' ') { out.push(' ') },
+        }
+    }
+    out.trim().to_string()
+}
+
+fn fold(c: char) -> char {
+    match c {
+        'à' | 'â' | 'ä' | 'á' | 'ã' | 'å' => 'a', 'é' | 'è' | 'ê' | 'ë' => 'e', 'î' | 'ï' | 'í' | 'ì' => 'i',
+        'ô' | 'ö' | 'ó' | 'ò' | 'õ' => 'o', 'ù' | 'û' | 'ü' | 'ú' => 'u', 'ç' => 'c', 'ñ' => 'n', 'ÿ' => 'y', c => c,
+    }
+}
+
+impl SongIndex {
+    pub fn new<'a>(items: impl IntoIterator<Item = (&'a str, &'a str, i64)>) -> Self {
+        let mut m: std::collections::HashMap<String, Vec<i64>> = Default::default();
+        for (t, a, d) in items { m.entry(format!("{}|{}", norm(t), norm(a))).or_default().push(d) }
+        SongIndex(m)
+    }
+    pub fn has(&self, title: &str, artist: &str, dur: i64) -> bool {
+        if title.trim().is_empty() { return false }
+        self.0.get(&format!("{}|{}", norm(title), norm(artist))).is_some_and(|v| v.iter().any(|d| (d - dur).abs() <= 3 || *d == 0 || dur == 0))
+    }
+}
+
+pub fn wanted(scope: &str, mine: &std::collections::HashSet<String>, songs: &SongIndex, theirs: &[TrackInfo], playlists: &[Playlist], can_play: impl Fn(&str) -> bool) -> Vec<TrackInfo> {
+    let missing = theirs.iter().filter(|t| !mine.contains(&t.id) && !songs.has(&t.title, &t.artist, t.dur) && can_play(&t.ext));
     match scope {
         "none" => vec![],
         "all" => missing.cloned().collect(),
@@ -466,5 +527,18 @@ mod tests {
         // Valeurs fixes, vérifiées aussi côté Swift (SyncInteropTests)
         assert_eq!(signature(&[7u8; 32], "post", "/v1/synchro", "1765000000000", &sha256_hex(b"")),
                    signature(&[7u8; 32], "POST", "/v1/synchro", "1765000000000", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+    }
+}
+
+#[cfg(test)]
+mod song_index_tests {
+    use super::*;
+    #[test]
+    fn meme_son_autre_identifiant() {
+        let idx = SongIndex::new([("Go the Distance (From \"Hercules\")", "Michael Bolton", 200)]);
+        assert!(idx.has("Go The Distance", "michael bolton", 202));
+        assert!(!idx.has("Go The Distance", "michael bolton", 260));
+        assert!(!idx.has("Zero to Hero", "Michael Bolton", 200));
+        assert!(SongIndex::new([("Élégie", "Fauré", 100)]).has("elegie", "faure", 101));
     }
 }

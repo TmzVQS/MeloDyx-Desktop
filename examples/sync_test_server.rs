@@ -20,7 +20,7 @@ impl SyncHost for Host {
     }
     fn wanted(&self, theirs: &[TrackInfo]) -> Vec<TrackInfo> {
         let mine: std::collections::HashSet<String> = self.tracks.lock().unwrap().iter().map(|t| t.id.clone()).collect();
-        wanted("all", &mine, theirs, &[], |_| true)
+        wanted("all", &mine, &Default::default(), theirs, &[], |_| true)
     }
     fn receive(&self, info: &TrackInfo, file: &std::path::Path) -> bool {
         println!("REÇU {} ({} octets)", info.name, std::fs::metadata(file).map(|m| m.len()).unwrap_or(0));

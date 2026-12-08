@@ -261,6 +261,12 @@ impl Core {
         Ok(paired)
     }
 
+    /// Échange des morceaux avec un appareil : lui envoyer les miens, recevoir les siens.
+    pub fn set_peer_exchange(&self, id: &str, send: bool, receive: bool) {
+        if let Some(p) = self.settings.lock().unwrap().peers.iter_mut().find(|p| p.id == id) { p.send = send; p.receive = receive }
+        self.save_settings();
+    }
+
     pub fn forget_peer(&self, id: &str) {
         self.settings.lock().unwrap().peers.retain(|p| p.id != id);
         self.save_settings();
@@ -381,6 +387,8 @@ impl SyncHost for HostRef {
             let mut s = self.0.settings.lock().unwrap();
             if let Some(old) = s.peers.iter().find(|p| p.id == peer.id) {
                 peer.last_sync = old.last_sync;
+                peer.send = old.send;
+                peer.receive = old.receive;
                 if peer.ip.is_none() { peer.ip = old.ip.clone(); peer.port = old.port; }
             }
             s.peers.retain(|p| p.id != peer.id);
@@ -413,11 +421,14 @@ impl SyncHost for HostRef {
         let (scope, source) = { let s = self.0.settings.lock().unwrap(); (s.scope.clone(), s.source.clone()) };
         if source == "internet" { return vec![] }
         let lib = self.0.lib.lock().unwrap();
-        sync::wanted(&scope, &lib.ids(), theirs, &lib.playlists, |_| true)
+        let songs = sync::SongIndex::new(lib.tracks.iter().map(|t| (t.title.as_str(), t.artist.as_str(), t.duration_sec)));
+        sync::wanted(&scope, &lib.ids(), &songs, theirs, &lib.playlists, |_| true)
     }
     fn receive(&self, info: &TrackInfo, file: &std::path::Path) -> bool {
         let mut lib = self.0.lib.lock().unwrap();
         if lib.has(&info.id) { return true }
+        // Déjà là sous un autre identifiant (même titre, artiste et durée) : pas de copie
+        if sync::SongIndex::new(lib.tracks.iter().map(|t| (t.title.as_str(), t.artist.as_str(), t.duration_sec))).has(&info.title, &info.artist, info.dur) { return true }
         let mut name = info.name.clone();
         if lib.music_dir.join(&name).exists() {
             let stem = std::path::Path::new(&info.name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();

@@ -875,7 +875,15 @@ impl App {
                 if ui.button("Synchroniser").clicked() { let (c, pp) = (self.core.clone(), p.clone()); std::thread::spawn(move || c.sync_with(&pp)); }
                 if ui.button("Oublier").clicked() { self.core.forget_peer(&p.id) }
             });
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                let (mut send, mut receive) = (p.send, p.receive);
+                let a = ui.checkbox(&mut send, format!("Envoyer mes morceaux à {}", p.name)).changed();
+                let b = ui.checkbox(&mut receive, format!("Recevoir ses morceaux")).changed();
+                if a || b { self.core.set_peer_exchange(&p.id, send, receive) }
+            });
         }
+        ui.label(RichText::new("Les playlists, favoris et l'historique sont toujours réunis ; ces cases ne règlent que l'échange des morceaux (fichiers).").weak());
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             if ui.button("Afficher mon QR code").clicked() { self.pairing = self.core.begin_pairing() }
