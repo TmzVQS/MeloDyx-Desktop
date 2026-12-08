@@ -484,3 +484,42 @@ mod tests {
         assert!(safe_file_name(&format!("{long}.m4a"), "x", "m4a").len() <= 124);
     }
 }
+
+/// Morceau supprimé par l'utilisateur, transmis aux autres appareils pour qu'ils le suppriment aussi.
+/// Oublié au bout de DELETED_DAYS jours.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct DeletedTrack {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub dur: i64,
+    pub at: Millis,
+}
+
+pub const DELETED_DAYS: i64 = 8;
+
+impl DeletedTrack {
+    /// Ce morceau (identifiant, ou même titre, artiste et durée à 3 s près), s'il était là avant la suppression.
+    pub fn covers(&self, id: &str, title: &str, artist: &str, dur: i64, added: Millis) -> bool {
+        if added >= self.at { return false }
+        id == self.id || (!self.title.is_empty() && norm(title) == norm(&self.title) && norm(artist) == norm(&self.artist)
+            && (dur == 0 || self.dur == 0 || (dur - self.dur).abs() <= 3))
+    }
+}
+
+/// Réunit deux listes de suppressions (la plus récente par morceau) et oublie les trop vieilles.
+pub fn merge_deleted(a: &[DeletedTrack], b: &[DeletedTrack], now: Millis) -> Vec<DeletedTrack> {
+    let limit = now - DELETED_DAYS * 86_400_000;
+    let mut out: Vec<DeletedTrack> = Vec::new();
+    for d in a.iter().chain(b) {
+        if d.at < limit || d.id.is_empty() { continue }
+        match out.iter_mut().find(|x| x.id == d.id) {
+            Some(x) => if d.at > x.at { *x = d.clone() },
+            None => out.push(d.clone()),
+        }
+    }
+    out
+}

@@ -169,6 +169,8 @@ pub struct Backup {
     pub downloads: Vec<(String, String)>,
     pub playlist_covers: BTreeMap<String, String>,
     pub track_covers: BTreeMap<String, String>,
+    /// Morceaux supprimés (8 jours), pour les supprimer aussi sur les autres appareils.
+    pub deleted_tracks: Vec<DeletedTrack>,
 }
 
 impl Backup {
@@ -184,6 +186,7 @@ impl Backup {
         });
         if let Some(d) = &self.device { o["device"] = json!(d) }
         if !self.tombstones.is_empty() { o["tombstones"] = json!(self.tombstones) }
+        if !self.deleted_tracks.is_empty() { o["deletedTracks"] = json!(self.deleted_tracks) }
         o
     }
 
@@ -203,6 +206,7 @@ impl Backup {
             downloads: list("downloads").iter().filter_map(|d| Some((d["id"].as_str()?.to_string(), d["name"].as_str()?.to_string()))).filter(|d| !d.0.is_empty()).collect(),
             playlist_covers: serde_json::from_value(v["playlistCovers"].clone()).unwrap_or_default(),
             track_covers: serde_json::from_value(v["trackCovers"].clone()).unwrap_or_default(),
+            deleted_tracks: list("deletedTracks").into_iter().filter_map(|d| serde_json::from_value(d).ok()).collect(),
         })
     }
 
@@ -220,6 +224,7 @@ impl Backup {
         Backup {
             created: a.created.max(b.created), device: a.device.clone(), prefs: a.prefs.clone(), playlists: pl, tombstones: tombs,
             stats, listens, edits: edits(&a.edits, &b.edits), downloads, playlist_covers: pc, track_covers: tc,
+            deleted_tracks: merge_deleted(&a.deleted_tracks, &b.deleted_tracks, now_ms()),
         }
     }
 }
@@ -245,6 +250,24 @@ mod tests {
         re.entries = vec![e("1", 60)]; re.updated = 60;
         assert_eq!(playlist(&rm, &re).entries.len(), 1);
         assert_eq!(playlist(&rm, &base).entries.len(), 0);
+    }
+
+    #[test]
+    fn deleted_tracks() {
+        let now = now_ms();
+        let d = |id: &str, at| DeletedTrack { id: id.into(), title: "Sh-Boom".into(), artist: "The Chords".into(), dur: 147, at };
+        let old = now - 9 * 86_400_000;
+        let m = merge_deleted(&[d("a", now - 10), d("b", old)], &[d("a", now)], now);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].at, now);
+        // Même son sous un autre identifiant, là avant la suppression : supprimé ; retéléchargé après : gardé
+        assert!(m[0].covers("x", "Sh-Boom (Remastered)", "the chords", 149, now - 1000));
+        assert!(!m[0].covers("x", "Sh-Boom", "The Chords", 147, now + 1000));
+        assert!(!m[0].covers("y", "Autre", "The Chords", 147, 0));
+        // Aller-retour JSON
+        let b = Backup { deleted_tracks: m.clone(), ..Default::default() };
+        let back = Backup::parse(&serde_json::to_vec(&b.to_json()).unwrap()).unwrap();
+        assert_eq!(back.deleted_tracks, m);
     }
 
     #[test]

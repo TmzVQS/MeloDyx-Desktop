@@ -21,6 +21,8 @@ pub struct Library {
     pub stats: HashMap<String, PlayStat>,
     pub listens: Vec<Listen>,
     pub edits: BTreeMap<String, TrackEdit>,
+    /// Morceaux supprimés ces 8 derniers jours (transmis aux autres appareils).
+    pub deleted: Vec<DeletedTrack>,
     /// Incrémenté à chaque modification (l'interface et la synchronisation s'en servent).
     pub version: u64,
 }
@@ -50,6 +52,7 @@ impl Library {
             stats: read_json::<Vec<PlayStat>>(&data_dir.join("history.json")).unwrap_or_default().into_iter().map(|s| (s.id.clone(), s)).collect(),
             listens: std::fs::read_to_string(data_dir.join("listens.tsv")).map(|t| parse_tsv(&t)).unwrap_or_default(),
             edits: read_json(&data_dir.join("track_edits.json")).unwrap_or_default(),
+            deleted: merge_deleted(&read_json::<Vec<DeletedTrack>>(&data_dir.join("morceaux-supprimes.json")).unwrap_or_default(), &[], now_ms()),
             data_dir, music_dir, version: 1,
         };
         lib.ensure_favorites();
@@ -114,7 +117,8 @@ impl Library {
     pub fn missing(&self, songs: &[Song]) -> Vec<Song> {
         let idx = crate::sync::SongIndex::new(self.tracks.iter().map(|t| (t.title.as_str(), t.artist.as_str(), t.duration_sec)));
         let have = self.ids();
-        songs.iter().filter(|s| !have.contains(&s.id) && !idx.has(&s.title, &s.artist, s.dur)).cloned().collect()
+        // Un titre supprimé ces derniers jours n'est pas retéléchargé automatiquement
+        songs.iter().filter(|s| !have.contains(&s.id) && !idx.has(&s.title, &s.artist, s.dur) && !self.was_deleted(&s.id, &s.title, &s.artist, s.dur, 0)).cloned().collect()
     }
     /// Le morceau tel qu'affiché (corrections appliquées), en une seule prise du verrou.
     pub fn display_of(&self, id: &str) -> Option<LocalTrack> { self.track(id).map(|t| self.display(t)) }
@@ -142,6 +146,20 @@ impl Library {
     }
 
     pub fn delete_tracks(&mut self, ids: &HashSet<String>) {
+        let now = now_ms();
+        let gone: Vec<DeletedTrack> = self.tracks.iter().filter(|t| ids.contains(&t.id) && !t.id.starts_with(LOCAL_PREFIX))
+            .map(|t| { let d = self.display(t); DeletedTrack { id: t.id.clone(), title: d.title, artist: d.artist, dur: t.duration_sec, at: now } }).collect();
+        self.deleted = merge_deleted(&self.deleted, &gone, now);
+        write_json(&self.data_dir.join("morceaux-supprimes.json"), &self.deleted);
+        self.remove_files(ids);
+    }
+
+    /// Ce morceau a-t-il été supprimé (ici ou sur un autre appareil) ces derniers jours ?
+    pub fn was_deleted(&self, id: &str, title: &str, artist: &str, dur: i64, added: Millis) -> bool {
+        self.deleted.iter().any(|d| d.covers(id, title, artist, dur, added))
+    }
+
+    fn remove_files(&mut self, ids: &HashSet<String>) {
         for t in self.tracks.iter().filter(|t| ids.contains(&t.id)) { let _ = std::fs::remove_file(self.music_dir.join(&t.file_name)); }
         self.tracks.retain(|t| !ids.contains(&t.id));
         self.save_tracks();
@@ -462,6 +480,7 @@ impl Library {
             listens: self.listens.clone(),
             edits: self.edits.clone(),
             downloads: self.tracks.iter().filter(|t| !t.id.starts_with(LOCAL_PREFIX)).map(|t| (t.id.clone(), t.file_name.clone())).collect(),
+            deleted_tracks: self.deleted.clone(),
             ..Default::default()
         }
     }
@@ -477,6 +496,13 @@ impl Library {
         self.stats = m.stats.iter().map(|s| (s.id.clone(), s.clone())).collect();
         self.listens = m.listens.clone();
         self.edits = m.edits.clone();
+        // Morceaux supprimés sur un autre appareil : supprimés ici aussi (s'ils étaient là avant)
+        self.deleted = merge_deleted(&self.deleted, &m.deleted_tracks, now_ms());
+        write_json(&self.data_dir.join("morceaux-supprimes.json"), &self.deleted);
+        let gone: HashSet<String> = self.tracks.iter()
+            .filter(|t| self.deleted.iter().any(|d| d.covers(&t.id, &t.title, &t.artist, t.duration_sec, t.added_at)))
+            .map(|t| t.id.clone()).collect();
+        if !gone.is_empty() { self.remove_files(&gone) }
         // Fichiers retrouvés par leur nom : leur lien YouTube revient
         for (id, name) in &m.downloads {
             if let Some(t) = self.tracks.iter_mut().find(|t| &t.file_name == name && t.id.starts_with(LOCAL_PREFIX)) { t.id = id.clone() }
