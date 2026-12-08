@@ -150,6 +150,8 @@ pub trait SyncHost: Send + Sync + 'static {
     /// Demande de téléchargement depuis YouTube (l'iPhone en mode « Wi-Fi seulement »).
     fn fetch_for_peer(&self, _songs: Vec<Song>) {}
     fn log(&self, line: String);
+    /// Un autre appareil vient de se synchroniser avec celui-ci.
+    fn received_from(&self, _id: &str) {}
 }
 
 // ───────────────────────────── Serveur ─────────────────────────────
@@ -251,6 +253,7 @@ fn handle(host: &dyn SyncHost, mut req: tiny_http::Request) {
             let Some(theirs) = open(&body, &key).ok().and_then(|d| Backup::parse(&d).ok()) else { return reply(req, 400, vec![], "text/plain") };
             let merged = Backup::merged(&host.export(), &theirs);
             host.apply(merged.clone());
+            host.received_from(&device);
             host.log(format!("Synchronisé avec {}", theirs.device.map(|d| d.name).unwrap_or_else(|| "un appareil".into())));
             reply(req, 200, sealed(&serde_json::to_vec(&merged.to_json()).unwrap()), "application/x-melodyx")
         }

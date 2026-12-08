@@ -436,4 +436,10 @@ impl SyncHost for HostRef {
     }
     fn fetch_for_peer(&self, songs: Vec<Song>) { self.0.enqueue(songs); }
     fn log(&self, line: String) { self.0.note(line) }
+    fn received_from(&self, id: &str) {
+        self.0.peer_states.lock().unwrap().insert(id.to_string(), PeerState::Ok(now_ms()));
+        if let Some(p) = self.0.settings.lock().unwrap().peers.iter_mut().find(|p| p.id == id) { p.last_sync = Some(now_ms()) }
+        self.0.save_settings();
+        self.0.repaint();
+    }
 }
