@@ -1,32 +1,60 @@
-//! Rendu hors écran de la fenêtre (cargo test --test apercu -- --ignored) : image dans tests/snapshots.
-//! Données vides : HOME pointe vers un dossier temporaire avant d'ouvrir le cœur de l'appli.
+//! Rendu hors écran de la fenêtre (cargo test --test apercu -- --ignored) : images dans le dossier MELO_APERCU
+//! (par défaut le dossier temporaire). Données fictives : HOME pointe vers un dossier temporaire où quelques
+//! morceaux inventés sont créés avec FFmpeg (s'il est installé).
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use std::path::Path;
+
+fn morceaux(dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let albums = [("Lueurs", "Nova Kamil", "2023", "0x3d5afe"), ("Marée basse", "Les Pas Perdus", "2021", "0x26a69a"),
+                  ("Néons", "Iris Vale", "2024", "0xef6c00"), ("Hiver doux", "Sami Roux", "2019", "0x8e24aa")];
+    let titres = ["Premier jour", "Ville lente", "Rivages", "Après minuit", "Sel", "Lumière d'août", "Sans bruit", "Tard", "Écho", "Le long du quai", "Brume", "Retour"];
+    for (i, t) in titres.iter().enumerate() {
+        let (album, artiste, annee, couleur) = albums[i % 4];
+        let out = dir.join(format!("{i:02} {t}.m4a"));
+        let cover = dir.join(format!(".pochette{i}.png"));
+        let _ = std::process::Command::new("ffmpeg").args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("gradients=s=300x300:c0={couleur}:c1=0x101018:n=2:seed={i}"), "-frames:v", "1"]).arg(&cover).status();
+        let _ = std::process::Command::new("ffmpeg").args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("sine=frequency={}:duration={}", 220 + i * 40, 150 + i * 13)])
+            .arg("-i").arg(&cover).args(["-map", "0:a", "-map", "1:v", "-c:a", "aac", "-b:a", "32k", "-c:v", "mjpeg", "-disposition:v", "attached_pic"])
+            .args(["-metadata", &format!("title={t}"), "-metadata", &format!("artist={artiste}"), "-metadata", &format!("album={album}"), "-metadata", &format!("date={annee}"), "-metadata", &format!("track={}", i / 4 + 1)])
+            .arg(&out).status();
+        let _ = std::fs::remove_file(cover);
+    }
+}
 
 #[test]
 #[ignore]
 fn apercu_fenetre() {
     let home = tempfile::tempdir().unwrap();
-    unsafe { std::env::set_var("HOME", home.path()); std::env::set_var("XDG_DATA_HOME", home.path()); std::env::set_var("APPDATA", home.path()) }
+    let out = std::env::var("MELO_APERCU").map(std::path::PathBuf::from).unwrap_or(std::env::temp_dir());
+    unsafe {
+        std::env::set_var("HOME", home.path()); std::env::set_var("XDG_DATA_HOME", home.path()); std::env::set_var("APPDATA", home.path());
+        std::env::set_var("MELO_NO_MEDIA", "1");
+    }
+    morceaux(&melodyx::core::default_music_dir());
     let core = melodyx::core::Core::open();
-    let mut h = Harness::builder().with_size(egui::vec2(1240.0, 820.0)).with_pixels_per_point(1.0)
+    core.lib.lock().unwrap().scan();
+    core.settings.lock().unwrap().volume = 0.0;
+    let clair = std::env::var("MELO_CLAIR").is_ok();
+    let mut h = Harness::builder().with_size(egui::vec2(1240.0, 820.0)).with_pixels_per_point(1.0).with_theme(if clair { egui::Theme::Light } else { egui::Theme::Dark })
         .build_eframe(|cc| melodyx::ui::App::new(cc, core));
+    for _ in 0..8 { h.run_steps(1); }
+    h.render().expect("rendu").save(out.join("apercu.png")).unwrap();
+    for (label, file) in [("Albums", "albums"), ("Artistes", "artistes"), ("Toutes les playlists", "playlists"), ("Réglages", "reglages"), ("Mes appareils", "appareils"), ("Accueil", "accueil"), ("Récap", "recap"), ("Explorer", "explorer")] {
+        h.get_by_label(label).click();
+        for _ in 0..6 { h.run_steps(1); }
+        h.render().unwrap().save(out.join(format!("apercu-{file}.png"))).unwrap();
+    }
+    h.get_by_label("Réglages").click();
+    for _ in 0..3 { h.run_steps(1); }
+    for (tab, file) in [("Son", "son"), ("À propos", "apropos")] {
+        h.get_by_label(tab).click();
+        for _ in 0..6 { h.run_steps(1); }
+        h.render().unwrap().save(out.join(format!("apercu-{file}.png"))).unwrap();
+    }
+    h.set_size(egui::vec2(900.0, 600.0));
+    h.get_by_label("Morceaux").click();
     for _ in 0..6 { h.run_steps(1); }
-    let img = h.render().expect("rendu");
-    img.save("/private/tmp/claude-501/s/010444537648/scratchpad/apercu.png").unwrap();
-    for size in [(900.0, 600.0)] {
-        h.set_size(egui::vec2(size.0, size.1));
-        for _ in 0..4 { h.run_steps(1); }
-        h.render().unwrap().save("/private/tmp/claude-501/s/010444537648/scratchpad/apercu-petit.png").unwrap();
-    }
-    for (y, file) in [(361.0, "reglages"), (332.0, "appareils"), (26.0, "accueil")] {
-        let pos = egui::pos2(70.0, y);
-        h.input_mut().events.push(egui::Event::PointerMoved(pos));
-        h.run_steps(1);
-        for pressed in [true, false] {
-            h.input_mut().events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
-            h.run_steps(1);
-        }
-        for _ in 0..4 { h.run_steps(1); }
-        h.render().unwrap().save(format!("/private/tmp/claude-501/s/010444537648/scratchpad/apercu-{file}.png")).unwrap();
-    }
+    h.render().unwrap().save(out.join("apercu-petit.png")).unwrap();
 }

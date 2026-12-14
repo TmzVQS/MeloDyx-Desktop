@@ -11,4 +11,5 @@ pub mod core;
 pub mod services;
 pub mod ui;
 pub mod theme;
+pub mod media;
 pub mod maj;

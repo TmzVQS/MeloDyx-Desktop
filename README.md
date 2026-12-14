@@ -7,6 +7,9 @@ MéloDyx pour **Mac, Windows et Linux** (Rust + egui), avec les mêmes fonctions
 
 | | |
 |---|---|
+| 🎧 **Lecteur complet** | Volume (molette, sourdine), choix de la sortie audio, égaliseur 10 bandes à glisser avec préréglages, pré-amplification, renfort des basses, balance, mono, égaliseur de volume, fondu enchaîné, vitesse, minuterie de sommeil, paroles synchronisées. |
+| ⌨️ **Clavier et touches multimédia** | Espace, flèches, ⌘↑/⌘↓ pour le volume… (`?` affiche la liste). Les touches lecture/suivant du clavier, le centre de contrôle de macOS, le volet multimédia de Windows et MPRIS sous Linux pilotent MéloDyx. |
+| 🎨 **Apparence** | Clair, sombre ou automatique, 8 couleurs d'accent, 4 tailles de texte ; bibliothèque en tableau triable (titre, artiste, album, durée, écoutes), grilles d'albums et d'artistes. |
 | 🔍 **Recherche et téléchargement** | YouTube Music via yt-dlp, en M4A, Opus ou MP3, avec titre, artiste, année et pochette intégrés. |
 | 🔄 **Mes appareils** | Jumelage une fois par QR code, puis tout se synchronise par le Wi-Fi de la maison : playlists, favoris, historique, corrections **fusionnés** (rien n'est remplacé) et morceaux téléchargés échangés. Détails : [SYNCHRO.md](https://github.com/TmzVQS/MeloDyx/blob/main/docs/SYNCHRO.md). |
 | 📶 **Internet ou Wi-Fi** | Télécharger les titres manquants par internet, seulement depuis mes appareils par le Wi-Fi, ou les deux. |
@@ -22,6 +25,7 @@ Télécharge la [dernière version](../../releases/latest) :
 - **Linux** : `MeloDyx-x86_64.AppImage`
 
 yt-dlp, FFmpeg et Deno s'installent tout seuls au premier lancement (yt-dlp est mis à jour chaque jour).
+Les nouvelles versions de MéloDyx sont proposées au lancement ; Réglages › À propos permet aussi de les chercher à la demande.
 
 ## 🛠️ Construire
 

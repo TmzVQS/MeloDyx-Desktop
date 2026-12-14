@@ -27,11 +27,35 @@ pub struct Effects {
     pub eq_on: bool,
     pub gains: [f32; 10],
     pub bass: f32,
+    /// Pré-amplification (dB), appliquée avant l'égaliseur : un gain négatif évite la saturation.
+    pub preamp: f32,
+    /// Balance gauche (-1) / droite (+1).
+    pub balance: f32,
+    /// Les deux canaux mélangés (une seule oreillette, enceinte unique).
+    pub mono: bool,
     pub version: u64,
 }
 
 impl Default for Effects {
-    fn default() -> Self { Effects { eq_on: false, gains: [0.0; 10], bass: 0.0, version: 0 } }
+    fn default() -> Self { Effects { eq_on: false, gains: [0.0; 10], bass: 0.0, preamp: 0.0, balance: 0.0, mono: false, version: 0 } }
+}
+
+/// Sorties audio disponibles (noms affichés par le système).
+pub fn outputs() -> Vec<String> {
+    use rodio::cpal::traits::HostTrait;
+    let mut v: Vec<String> = rodio::cpal::default_host().output_devices().map(|d| d.map(|d| d.to_string()).collect()).unwrap_or_default();
+    v.dedup();
+    v
+}
+
+fn open_sink(output: &str) -> Option<rodio::MixerDeviceSink> {
+    use rodio::cpal::traits::HostTrait;
+    if !output.is_empty()
+        && let Some(d) = rodio::cpal::default_host().output_devices().ok().and_then(|mut it| it.find(|d| d.to_string() == output))
+        && let Ok(s) = rodio::DeviceSinkBuilder::from_device(d).and_then(|b| b.open_sink_or_fallback()) {
+        return Some(s)
+    }
+    rodio::DeviceSinkBuilder::open_default_sink().ok()
 }
 
 pub const EQ_FREQS: [f32; 10] = [32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
@@ -56,6 +80,11 @@ pub struct Player {
     original: Option<Vec<QueueItem>>,
     fading: Option<(usize, Instant)>,
     gain: f32,
+    /// Volume choisi (0 à 1) et coupure du son.
+    pub volume: f32,
+    pub muted: bool,
+    /// Sortie audio choisie ("" = celle du système).
+    pub output: String,
     listened: f64,
     last_pos: f64,
     counted: bool,
@@ -72,8 +101,10 @@ pub struct Player {
 struct Saved { queue: Vec<QueueItem>, index: usize, position: f64, shuffle: bool, repeat: Repeat }
 
 impl Player {
-    pub fn new(save_path: PathBuf) -> Player {
-        let sink = rodio::DeviceSinkBuilder::open_default_sink().ok();
+    pub fn new(save_path: PathBuf) -> Player { Player::with_output(save_path, "") }
+
+    pub fn with_output(save_path: PathBuf, output: &str) -> Player {
+        let sink = open_sink(output);
         let voices = match &sink {
             Some(s) => vec![rodio::Player::connect_new(s.mixer()), rodio::Player::connect_new(s.mixer())],
             None => vec![],
@@ -81,7 +112,7 @@ impl Player {
         let mut p = Player {
             _sink: sink, voices, active: 0, queue: vec![], index: 0, playing: false, loading: false, duration: 0.0, error: None,
             shuffle: false, repeat: Repeat::Off, speed: 1.0, crossfade: 0.0, sleep_at: None, sleep_end_of_track: false,
-            effects: Arc::new(Mutex::new(Effects::default())), original: None, fading: None, gain: 1.0, listened: 0.0, last_pos: 0.0,
+            effects: Arc::new(Mutex::new(Effects::default())), original: None, fading: None, gain: 1.0, volume: 1.0, muted: false, output: output.to_string(), listened: 0.0, last_pos: 0.0,
             counted: false, next_key: 1, saved_pos: 0.0, save_path, last_save: Instant::now(), listen_to_record: None, ended: false,
         };
         if p.voices.is_empty() { p.error = Some("Aucune sortie audio".into()) }
@@ -211,7 +242,7 @@ impl Player {
         v.clear();
         v.append(source);
         self.gain = 10f32.powf(gain_db.clamp(-12.0, 9.0) as f32 / 20.0);
-        v.set_volume(if crossfading { 0.0 } else { self.gain });
+        v.set_volume(if crossfading { 0.0 } else { self.level() });
         v.set_speed(self.speed);
         if start_at > 0.5 { let _ = v.try_seek(Duration::from_secs_f64(start_at)); }
         if autoplay { v.play(); self.playing = true } else { v.pause(); self.playing = false; self.saved_pos = start_at }
@@ -240,6 +271,51 @@ impl Player {
         }
     }
 
+    /// Niveau de sortie : gain de l'égaliseur de volume × volume choisi (courbe perceptive).
+    fn level(&self) -> f32 { if self.muted { 0.0 } else { self.gain * self.volume.clamp(0.0, 1.0).powi(2) } }
+
+    pub fn set_volume(&mut self, v: f32) {
+        self.volume = v.clamp(0.0, 1.0);
+        if self.volume > 0.0 { self.muted = false }
+        self.apply_volume();
+    }
+
+    pub fn toggle_mute(&mut self) { self.muted = !self.muted; self.apply_volume(); }
+
+    fn apply_volume(&mut self) {
+        if self.fading.is_some() { return }
+        let l = self.level();
+        if let Some(v) = self.voices.get(self.active) { v.set_volume(l) }
+    }
+
+    /// Avance ou recule de `delta` secondes.
+    pub fn seek_by(&mut self, delta: f64) {
+        if self.needs_load() { return }
+        let t = (self.position() + delta).max(0.0);
+        if t >= self.duration - 0.5 && delta > 0.0 { return }
+        self.seek(t)
+    }
+
+    /// Change de sortie audio. Renvoie (position, en lecture) pour que l'appli recharge le morceau.
+    pub fn set_output(&mut self, output: &str) -> (f64, bool) {
+        let state = (self.position(), self.playing);
+        for v in &self.voices { v.stop() }
+        self.voices.clear();
+        self._sink = None;
+        self._sink = open_sink(output);
+        self.output = output.to_string();
+        self.voices = match &self._sink {
+            Some(s) => vec![rodio::Player::connect_new(s.mixer()), rodio::Player::connect_new(s.mixer())],
+            None => vec![],
+        };
+        self.active = 0;
+        self.fading = None;
+        self.playing = false;
+        self.saved_pos = state.0;
+        self.error = if self.voices.is_empty() { Some("Aucune sortie audio".into()) } else { None };
+        state
+    }
+
     pub fn set_speed(&mut self, s: f32) {
         self.speed = s.clamp(0.5, 2.0);
         for v in &self.voices { v.set_speed(self.speed) }
@@ -264,10 +340,10 @@ impl Player {
         }
         if let Some((old, until)) = self.fading {
             let left = until.saturating_duration_since(Instant::now()).as_secs_f32();
-            if left <= 0.0 { self.voices[old].stop(); self.fading = None; self.voices[self.active].set_volume(self.gain) } else {
+            if left <= 0.0 { self.voices[old].stop(); self.fading = None; self.voices[self.active].set_volume(self.level()) } else {
                 let k = left / self.crossfade.max(0.1);
-                self.voices[old].set_volume(k * self.gain);
-                self.voices[self.active].set_volume((1.0 - k) * self.gain);
+                self.voices[old].set_volume(k * self.level());
+                self.voices[self.active].set_volume((1.0 - k) * self.level());
             }
         }
         if let Some(t) = self.sleep_at && Instant::now() >= t { self.sleep_at = None; self.pause(); return None }
@@ -339,11 +415,16 @@ pub struct Equalizer<S: Source> {
     channel: usize,
     count: u32,
     on: bool,
+    pre: f32,
+    balance: f32,
+    mono: bool,
+    /// Échantillon déjà calculé du canal droit (mode mono).
+    pending: Option<f32>,
 }
 
 impl<S: Source> Equalizer<S> {
     pub fn new(inner: S, effects: Arc<Mutex<Effects>>) -> Self {
-        let mut e = Equalizer { inner, effects, version: u64::MAX, filters: vec![], state: vec![], channel: 0, count: 0, on: false };
+        let mut e = Equalizer { inner, effects, version: u64::MAX, filters: vec![], state: vec![], channel: 0, count: 0, on: false, pre: 1.0, balance: 0.0, mono: false, pending: None };
         e.refresh();
         e
     }
@@ -360,15 +441,34 @@ impl<S: Source> Equalizer<S> {
             }
         }
         if fx.bass > 0.05 { f.push(Biquad::low_shelf(90.0, fx.bass, sr)) }
-        self.on = !f.is_empty();
+        self.pre = 10f32.powf(fx.preamp.clamp(-12.0, 12.0) / 20.0);
+        self.balance = fx.balance.clamp(-1.0, 1.0);
+        self.mono = fx.mono;
+        self.on = !f.is_empty() || (self.pre - 1.0).abs() > 0.001 || self.balance.abs() > 0.01 || self.mono;
         if self.state.len() != f.len() { self.state = vec![[[0.0; 4]; 8]; f.len()] }
         self.filters = f;
+    }
+}
+
+impl<S: Source> Equalizer<S> {
+    fn process(&mut self, x: f32, ch: usize) -> f32 {
+        let mut v = x * self.pre;
+        for (i, f) in self.filters.iter().enumerate() {
+            let s = &mut self.state[i][ch];
+            let y = f.b0 * v + f.b1 * s[0] + f.b2 * s[1] - f.a1 * s[2] - f.a2 * s[3];
+            s[1] = s[0]; s[0] = v; s[3] = s[2]; s[2] = y;
+            v = y;
+        }
+        if self.balance < 0.0 && ch == 1 { v *= 1.0 + self.balance }
+        if self.balance > 0.0 && ch == 0 { v *= 1.0 - self.balance }
+        v.clamp(-1.0, 1.0)
     }
 }
 
 impl<S: Source> Iterator for Equalizer<S> {
     type Item = rodio::Sample;
     fn next(&mut self) -> Option<rodio::Sample> {
+        if let Some(p) = self.pending.take() { return Some(p) }
         let x = self.inner.next()?;
         self.count = self.count.wrapping_add(1);
         if self.count % 4096 == 0 { self.refresh() }
@@ -376,14 +476,16 @@ impl<S: Source> Iterator for Equalizer<S> {
         let ch = self.channel.min(7);
         self.channel = (self.channel + 1) % channels.max(1);
         if !self.on { return Some(x) }
-        let mut v = x;
-        for (i, f) in self.filters.iter().enumerate() {
-            let s = &mut self.state[i][ch];
-            let y = f.b0 * v + f.b1 * s[0] + f.b2 * s[1] - f.a1 * s[2] - f.a2 * s[3];
-            s[1] = s[0]; s[0] = v; s[3] = s[2]; s[2] = y;
-            v = y;
+        // Mono : gauche et droite lus ensemble puis mélangés
+        if self.mono && channels == 2 && ch == 0 && let Some(r) = self.inner.next() {
+            self.count = self.count.wrapping_add(1);
+            self.channel = 0;
+            let m = (x + r) * 0.5;
+            let l = self.process(m, 0);
+            self.pending = Some(self.process(m, 1));
+            return Some(l)
         }
-        Some(v.clamp(-1.0, 1.0))
+        Some(self.process(x, ch))
     }
 }
 
@@ -394,7 +496,59 @@ impl<S: Source> Source for Equalizer<S> {
     fn total_duration(&self) -> Option<Duration> { self.inner.total_duration() }
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
         self.channel = 0;
+        self.pending = None;
         for s in &mut self.state { *s = [[0.0; 4]; 8] }
         self.inner.try_seek(pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZero;
+
+    fn run(fx: Effects, data: Vec<f32>) -> Vec<f32> {
+        let src = rodio::buffer::SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(44100).unwrap(), data);
+        let eff = Arc::new(Mutex::new(Effects { version: 1, ..fx }));
+        Equalizer::new(src, eff).collect()
+    }
+
+    #[test]
+    fn mono_melange_les_canaux() {
+        let out = run(Effects { mono: true, ..Default::default() }, vec![1.0, 0.0, 0.0, 0.5]);
+        assert_eq!(out, vec![0.5, 0.5, 0.25, 0.25]);
+    }
+
+    #[test]
+    fn balance_baisse_un_cote() {
+        let out = run(Effects { balance: 1.0, ..Default::default() }, vec![0.8, 0.8]);
+        assert_eq!(out, vec![0.0, 0.8]);
+        let out = run(Effects { balance: -0.5, ..Default::default() }, vec![0.8, 0.8]);
+        assert_eq!(out, vec![0.8, 0.4]);
+    }
+
+    #[test]
+    fn preampli_negative_reduit_le_niveau() {
+        let out = run(Effects { preamp: -6.0, ..Default::default() }, vec![1.0, -1.0]);
+        assert!((out[0] - 0.501).abs() < 0.01 && (out[1] + 0.501).abs() < 0.01);
+    }
+
+    #[test]
+    fn sans_effet_le_son_est_intact() {
+        let data = vec![0.3, -0.2, 0.9, -0.9];
+        assert_eq!(run(Effects::default(), data.clone()), data);
+    }
+
+    #[test]
+    fn volume_et_sourdine() {
+        let mut p = Player::new(std::env::temp_dir().join("melodyx-test-file.json"));
+        p.set_volume(0.5);
+        assert!((p.level() - 0.25).abs() < 1e-6);
+        p.toggle_mute();
+        assert_eq!(p.level(), 0.0);
+        p.set_volume(0.8);
+        assert!(!p.muted && p.level() > 0.6);
+        p.set_volume(3.0);
+        assert_eq!(p.volume, 1.0);
     }
 }

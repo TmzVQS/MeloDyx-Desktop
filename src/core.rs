@@ -44,6 +44,28 @@ pub struct Settings {
     pub domotech: bool,
     pub start_tab: String,
     pub pins: Vec<String>,
+    /// Volume (0 à 1) et coupure du son.
+    pub volume: f32,
+    pub muted: bool,
+    /// Sortie audio ("" = celle du système).
+    pub output: String,
+    /// Pré-amplification avant l'égaliseur (dB).
+    pub preamp: f32,
+    /// Balance gauche/droite (-1 à 1).
+    pub balance: f32,
+    pub mono: bool,
+    /// Saut avant/arrière avec les flèches (secondes).
+    pub seek_step: u32,
+    /// Reprendre la lecture au lancement.
+    pub play_on_start: bool,
+    /// Couleur d'accent (rouge, rose, orange, vert, bleu, indigo, violet, graphite).
+    pub accent: String,
+    /// Taille de l'interface (100 % = 1.0).
+    pub zoom: f32,
+    /// Touches multimédia du clavier et commandes du système (centre de contrôle, barre des tâches, MPRIS).
+    pub media_keys: bool,
+    /// Le morceau en cours apparaît dans le titre de la fenêtre.
+    pub title_now_playing: bool,
 }
 
 impl Default for Settings {
@@ -53,6 +75,8 @@ impl Default for Settings {
             crossfade: 0.0, normalize: true, autoplay: true, lyrics: true, eq_on: false, eq_preset: "FLAT".into(), eq_custom: [0.0; 10],
             bass: 0.0, speed: 1.0, theme: "system".into(), sync_enabled: true, source: "both".into(), scope: "all".into(), port: 47410,
             peers: vec![], auto_backup: true, last_backup: 0, domotech: true, start_tab: "songs".into(), pins: vec![],
+            volume: 0.8, muted: false, output: String::new(), preamp: 0.0, balance: 0.0, mono: false, seek_step: 10, play_on_start: false,
+            accent: "rouge".into(), zoom: 1.0, media_keys: true, title_now_playing: true,
         }
     }
 }
