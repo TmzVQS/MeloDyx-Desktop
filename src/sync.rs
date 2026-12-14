@@ -432,7 +432,10 @@ pub fn sync(host: &dyn SyncHost, peer: &Peer, playable: &[&str], progress: &dyn 
     let (data, _) = request(peer, &me.id, host.port(), &key, "GET", "/v1/morceaux", &[], &[], 30)?;
     let theirs: Vec<TrackInfo> = serde_json::from_slice(&open(&data, &key).map_err(bad)?).map_err(|e| SyncError::Bad(e.to_string()))?;
     let wanted = if peer.receive { host.wanted(&theirs) } else { Vec::new() };
+    // Interrupteurs relus à chaque morceau : les couper arrête aussi un échange déjà en cours
+    let current = |f: fn(&Peer) -> bool| host.peers().iter().find(|x| x.id == peer.id).map(f).unwrap_or(false);
     for (i, t) in wanted.iter().enumerate() {
+        if !current(|x| x.receive) { progress("Réception coupée".into()); break }
         progress(format!("Réception {}/{} : {}", i + 1, wanted.len(), t.title));
         let target = format!("/v1/morceaux/{}?formats={}", url_path(&t.id), playable.join(","));
         match request(peer, &me.id, host.port(), &key, "GET", &target, &[], &[], 600) {
@@ -452,12 +455,13 @@ pub fn sync(host: &dyn SyncHost, peer: &Peer, playable: &[&str], progress: &dyn 
         }
     }
 
-    let manifest = if peer.send { host.manifest() } else { Vec::new() };
+    let manifest = if current(|x| x.send) { host.manifest() } else { Vec::new() };
     let body = seal(&serde_json::to_vec(&manifest).unwrap(), &key).map_err(bad)?;
     let (data, _) = request(peer, &me.id, host.port(), &key, "POST", "/v1/souhaits", &body, &[], 60)?;
     let want: Vec<String> = serde_json::from_slice(&open(&data, &key).map_err(bad)?).unwrap_or_default();
     let to_send: Vec<&TrackInfo> = manifest.iter().filter(|t| want.contains(&t.id)).collect();
     for (i, t) in to_send.iter().enumerate() {
+        if !current(|x| x.send) { progress("Envoi coupé".into()); break }
         progress(format!("Envoi {}/{} : {}", i + 1, to_send.len(), t.title));
         let Some(path) = host.file(&t.id, &[]) else { continue };
         let Ok(bytes) = std::fs::read(&path) else { continue };
