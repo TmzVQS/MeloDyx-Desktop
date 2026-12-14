@@ -3,6 +3,8 @@
 MéloDyx pour **Mac, Windows et Linux** (Rust + egui), avec les mêmes fonctions et le même format de données que
 [MéloDyx Android](https://github.com/TmzVQS/MeloDyx).
 
+![MéloDyx Desktop : la bibliothèque (morceaux fictifs)](docs/capture.png)
+
 | | |
 |---|---|
 | 🔍 **Recherche et téléchargement** | YouTube Music via yt-dlp, en M4A, Opus ou MP3, avec titre, artiste, année et pochette intégrés. |
