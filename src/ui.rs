@@ -30,6 +30,8 @@ struct Cache {
 }
 
 pub struct App {
+    /// Bandeau de mise à jour masqué jusqu'au prochain lancement.
+    maj_plus_tard: bool,
     core: Arc<Core>,
     player: Player,
     page: Page,
@@ -77,6 +79,7 @@ impl App {
         }
         let start = match core.settings.lock().unwrap().start_tab.as_str() { "home" => Page::Home, _ => Page::Songs };
         let mut app = App {
+            maj_plus_tard: false,
             core, player, page: start, history: vec![], cache: Default::default(), loading: HashSet::new(), query: String::new(),
             submitted: String::new(), filter: youtube::Filter::Songs, lib_filter: String::new(), side: Side::None, pending_load: None,
             pairing: None, pair_input: String::new(), import_link: String::new(), import_text: String::new(), import_name: String::new(),
@@ -1278,7 +1281,53 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) { self.ui_app(ui, frame) }
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.player.save() }
+}
+
+impl App {
+    /// Bandeau « nouvelle version » : mise à jour en un clic (téléchargée, installée à la place, relancée).
+    fn bandeau_maj(&mut self, ui: &mut Ui) {
+        use crate::maj::Etat;
+        let etat = self.core.maj.lock().unwrap().clone();
+        let (texte, offre) = match &etat {
+            Etat::Rien => return,
+            Etat::Dispo(o) => {
+                if self.maj_plus_tard { return }
+                (format!("MéloDyx {} est disponible (vous avez la {}).", o.version, env!("CARGO_PKG_VERSION")), Some(o.clone()))
+            }
+            Etat::EnCours(m) => (m.clone(), None),
+            Etat::Erreur(e) => (format!("Mise à jour impossible : {e}"), None),
+        };
+        egui::Frame::new().fill(ACCENT.gamma_multiply(0.12)).corner_radius(10.0).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::semibold(&texte));
+                if let Some(o) = &offre {
+                    if theme::primary(ui, "Mettre à jour").clicked() {
+                        let (c, o, ctx) = (self.core.clone(), o.clone(), ui.ctx().clone());
+                        *c.maj.lock().unwrap() = Etat::EnCours("Préparation…".into());
+                        std::thread::spawn(move || {
+                            let etape = |m: String| { *c.maj.lock().unwrap() = Etat::EnCours(m); ctx.request_repaint(); };
+                            match crate::maj::installer(&o, &etape) {
+                                // L'appli se ferme ; la nouvelle version prend sa place et s'ouvre toute seule
+                                Ok(()) => { c.save_settings(); ctx.send_viewport_cmd(egui::ViewportCommand::Close) }
+                                Err(e) => { *c.maj.lock().unwrap() = Etat::Erreur(e.to_string()); ctx.request_repaint(); }
+                            }
+                        });
+                    }
+                    if theme::secondary(ui, "Plus tard").clicked() { self.maj_plus_tard = true }
+                } else if matches!(etat, Etat::Erreur(_)) && theme::secondary(ui, "Fermer").clicked() {
+                    *self.core.maj.lock().unwrap() = Etat::Rien;
+                }
+            });
+            if let Some(o) = offre.filter(|o| !o.notes.is_empty()) {
+                ui.label(egui::RichText::new(o.notes.lines().next().unwrap_or_default()).size(12.0).weak());
+            }
+        });
+        ui.add_space(10.0);
+    }
+
+    fn ui_app(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drive_player();
         if self.player.playing || self.player.loading { ctx.request_repaint_after(std::time::Duration::from_millis(250)) }
@@ -1324,6 +1373,7 @@ impl eframe::App for App {
                 .show(ui, |ui| self.side_panel(ui));
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(panel_fill).inner_margin(egui::Margin { left: 28, right: 20, top: if mac { 30 } else { 14 }, bottom: 0 })).show(ui, |ui| {
+            self.bandeau_maj(ui);
             if !self.history.is_empty() {
                 if ui.add(egui::Button::new(theme::semibold("‹ Retour").color(ACCENT)).frame(false)).clicked() { self.page = self.history.pop().unwrap() }
             }
@@ -1393,7 +1443,6 @@ impl eframe::App for App {
         let _ = &self.selected;
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.player.save() }
 }
 
 fn bars(ui: &mut Ui, data: &[(String, f32)]) {

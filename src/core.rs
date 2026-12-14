@@ -102,6 +102,8 @@ pub struct Core {
     receiving: Mutex<()>,
     busy_peers: Mutex<std::collections::HashSet<String>>,
     settings_path: PathBuf,
+    /// Mise à jour de l'appli : disponible, en cours, ou erreur.
+    pub maj: Mutex<crate::maj::Etat>,
 }
 
 impl Core {
@@ -119,6 +121,7 @@ impl Core {
             tools_status: Mutex::new(String::new()), pairing_key: Mutex::new(None), peer_states: Mutex::new(Default::default()),
             log: Mutex::new(vec![]), toast: Mutex::new(None), port: Mutex::new(0), ctx: Mutex::new(None), syncing: Mutex::new(false),
             discovered: Mutex::new(Default::default()), receiving: Mutex::new(()), busy_peers: Mutex::new(Default::default()), data_dir, settings_path,
+            maj: Mutex::new(Default::default()),
         });
         core.save_settings();
         core
@@ -201,6 +204,15 @@ impl Core {
             }
             Err(e) => self.note(format!("Serveur de synchronisation : {e}")),
         }
+        // Mise à jour de l'appli : vérifiée au démarrage puis toutes les 6 heures
+        crate::maj::menage();
+        let c = self.clone();
+        std::thread::spawn(move || loop {
+            if matches!(*c.maj.lock().unwrap(), crate::maj::Etat::Rien | crate::maj::Etat::Dispo(_)) {
+                if let Ok(Some(o)) = crate::maj::verifier() { *c.maj.lock().unwrap() = crate::maj::Etat::Dispo(o); c.repaint(); }
+            }
+            std::thread::sleep(Duration::from_secs(6 * 3600));
+        });
         // Synchronisation régulière (toutes les 5 minutes) et sauvegarde du jour
         let c = self.clone();
         std::thread::spawn(move || loop {
