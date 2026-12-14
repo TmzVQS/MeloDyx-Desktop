@@ -2454,7 +2454,7 @@ dependencies = [
 
 [[package]]
 name = "melodyx"
-version = "1.0.22"
+version = "1.0.23"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2473,6 +2473,7 @@ dependencies = [
  "local-ip-address",
  "lofty",
  "mdns-sd",
+ "memmap2",
  "qrcode",
  "rand 0.10.4",
  "raw-window-handle",

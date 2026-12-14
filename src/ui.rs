@@ -63,10 +63,14 @@ pub struct App {
     settings_tab: usize,
     show_shortcuts: bool,
     outputs: Vec<String>,
+    /// Liste des sorties audio en cours de lecture (en arrière-plan : elle peut prendre une seconde).
+    outputs_rx: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    outputs_loaded: bool,
     title_shown: String,
     focus_search: bool,
     settings_dirty: bool,
     maj_check: Arc<Mutex<String>>,
+    views: LibViews,
 }
 
 /// Image d'une vignette ou d'un en-tête.
@@ -81,6 +85,30 @@ enum SortBy { Added, Title, Artist, Album, Duration, Plays }
 
 #[derive(PartialEq)]
 enum Side { None, Queue, Lyrics }
+
+/// Listes de la bibliothèque prêtes à afficher, refaites seulement quand la bibliothèque (son numéro de version),
+/// le filtre ou le tri changent : recalculées à chaque image, elles faisaient ramer toute la fenêtre.
+#[derive(Default)]
+struct LibViews {
+    songs: Option<((u64, String, SortBy, bool), Arc<(Vec<LocalTrack>, Vec<Song>)>)>,
+    /// Albums : morceaux dans l'ordre du disque, sous-titre (artiste · année).
+    albums: Option<((u64, String), Arc<Vec<(Vec<LocalTrack>, String)>>)>,
+    artists: Option<((u64, String), Arc<Vec<(String, Vec<LocalTrack>)>>)>,
+    /// Accueil : écoutés récemment, plus écoutés, derniers ajouts, playlists épinglées.
+    home: Option<((u64, Vec<String>), Arc<HomeLists>)>,
+    /// Page Playlists : par dossier, chaque playlist avec ses titres.
+    playlists: Option<(u64, Arc<Vec<(String, Vec<(Playlist, Vec<Song>)>)>>)>,
+    /// Une playlist : la playlist, ses titres, ceux qui manquent sur l'ordinateur.
+    playlist: Option<((u64, String), Arc<(Playlist, Vec<Song>, Vec<Song>)>)>,
+    /// Page d'un album ou d'un artiste de la bibliothèque.
+    group: Option<((u64, Option<String>, Option<String>), Arc<(Vec<LocalTrack>, Vec<Song>)>)>,
+    /// Page d'un artiste en ligne : ses morceaux déjà sur l'ordinateur.
+    mine: Option<((u64, String), Arc<Vec<Song>>)>,
+    /// Les playlists intelligentes dépendent aussi de la date : listes refaites au moins toutes les 30 s.
+    since: Option<std::time::Instant>,
+}
+
+type HomeLists = (Vec<Song>, Vec<Song>, Vec<Song>, Vec<(String, String, Vec<Song>)>);
 
 impl App {
     pub fn new(cc: &eframe::CreationContext, core: Arc<Core>) -> App {
@@ -114,8 +142,8 @@ impl App {
             submitted: String::new(), filter: youtube::Filter::Songs, lib_filter: String::new(), side: Side::None, pending_load: None,
             pairing: None, pair_input: String::new(), import_link: String::new(), import_text: String::new(), import_name: String::new(),
             new_name: String::new(), rename: None, recap_period: 1, dups: None, status: String::new(), selected: HashSet::new(), edit: None,
-            media: Default::default(), sort: (SortBy::Added, false), settings_tab: 0, show_shortcuts: false, outputs: vec![], title_shown: String::new(),
-            focus_search: false, settings_dirty: false, maj_check: Default::default(),
+            media: Default::default(), sort: (SortBy::Added, false), settings_tab: 0, show_shortcuts: false, outputs: vec![], outputs_rx: None, outputs_loaded: false, title_shown: String::new(),
+            focus_search: false, settings_dirty: false, maj_check: Default::default(), views: Default::default(),
         };
         if app.player.current().is_some() { app.pending_load = Some((app.player.index, play_on_start, app.player.restore_position())) }
         app
@@ -641,16 +669,8 @@ impl App {
         use chrono::Timelike;
         let h = chrono::Local::now().hour();
         theme::page_title(ui, "Accueil", if h < 5 || h >= 18 { "Bonsoir" } else { "Bonjour" });
-        let (recent, top, added, pins) = {
-            let lib = self.core.lib.lock().unwrap();
-            let pins = self.core.settings.lock().unwrap().pins.clone();
-            let mut added: Vec<LocalTrack> = lib.display_tracks();
-            added.sort_by_key(|t| -t.added_at);
-            let entry = |s: &PlayStat| Entry { id: s.id.clone(), title: s.title.clone(), artist: s.artist.clone(), dur: s.dur, thumb: s.thumb.clone(), at: 0 }.song();
-            (lib.recent(12).iter().map(entry).collect::<Vec<_>>(), lib.top(12).iter().map(entry).collect::<Vec<_>>(),
-             added.iter().take(12).map(|t| t.song()).collect::<Vec<_>>(),
-             pins.iter().filter_map(|id| lib.playlist(id).map(|p| (p.id.clone(), p.name.clone(), lib.songs_of(p)))).collect::<Vec<_>>())
-        };
+        let lists = self.home_view();
+        let (recent, top, added, pins) = &*lists;
         if !pins.is_empty() {
             self.section_head(ui, "Épinglées", None);
             let (_, w) = Self::grid_cols(ui, 150.0);
@@ -658,15 +678,15 @@ impl App {
                 ui.spacing_mut().item_spacing = egui::vec2(22.0, 16.0);
                 for (id, name, songs) in pins {
                     let art = songs.first().cloned().map(Art::Song).unwrap_or(Art::Icon(ic::PUSH_PIN));
-                    let (open, play) = self.tile(ui, w, art, false, &name, &plural(songs.len(), "titre"), !songs.is_empty());
-                    if open { self.go(Page::Playlist(id)) } else if play { self.play(songs, 0, false) }
+                    let (open, play) = self.tile(ui, w, art, false, name, &plural(songs.len(), "titre"), !songs.is_empty());
+                    if open { self.go(Page::Playlist(id.clone())) } else if play { self.play(songs.clone(), 0, false) }
                 }
             });
         }
         for (title, list) in [("Écoutés récemment", recent), ("Tes plus écoutés", top), ("Derniers ajouts", added)] {
             if list.is_empty() { continue }
             self.section_head(ui, title, None);
-            self.song_grid(ui, &list, 12);
+            self.song_grid(ui, list, 12);
         }
         ui.add_space(10.0);
         if theme::tool(ui, ic::CHART_BAR, "Ton récap d'écoute").clicked() { self.go(Page::Recap) }
@@ -833,6 +853,8 @@ impl App {
         });
     }
 
+    fn lib_version(&self) -> u64 { self.core.lib.lock().unwrap().version }
+
     fn filtered_tracks(&self) -> Vec<LocalTrack> {
         let f = norm(&self.lib_filter);
         self.core.lib.lock().unwrap().display_tracks().into_iter()
@@ -842,11 +864,12 @@ impl App {
     fn sorted_tracks(&self) -> Vec<LocalTrack> {
         let mut v = self.filtered_tracks();
         let low = |s: &str| norm(s);
+        // Clés calculées une fois par morceau (et non à chaque comparaison)
         match self.sort.0 {
             SortBy::Added => v.sort_by_key(|t| t.added_at),
-            SortBy::Title => v.sort_by_key(|t| low(&t.title)),
-            SortBy::Artist => v.sort_by_key(|t| (low(&main_artist(&t.artist)), low(&t.album), t.disc_number, t.track_number)),
-            SortBy::Album => v.sort_by_key(|t| (low(&t.album), t.disc_number, t.track_number)),
+            SortBy::Title => v.sort_by_cached_key(|t| low(&t.title)),
+            SortBy::Artist => v.sort_by_cached_key(|t| (low(&main_artist(&t.artist)), low(&t.album), t.disc_number, t.track_number)),
+            SortBy::Album => v.sort_by_cached_key(|t| (low(&t.album), t.disc_number, t.track_number)),
             SortBy::Duration => v.sort_by_key(|t| t.duration_sec),
             SortBy::Plays => {
                 let mut n: HashMap<String, usize> = HashMap::new();
@@ -856,6 +879,126 @@ impl App {
         }
         if !self.sort.1 { v.reverse() }
         v
+    }
+
+    /// Morceaux filtrés et triés (page Morceaux), refaits seulement si quelque chose a changé.
+    fn songs_view(&mut self) -> Arc<(Vec<LocalTrack>, Vec<Song>)> {
+        let key = (self.lib_version(), self.lib_filter.clone(), self.sort.0, self.sort.1);
+        if let Some((k, v)) = &self.views.songs && *k == key { return v.clone() }
+        let tracks = self.sorted_tracks();
+        let songs = tracks.iter().map(|t| t.song()).collect();
+        let v = Arc::new((tracks, songs));
+        self.views.songs = Some((key, v.clone()));
+        v
+    }
+
+    fn albums_view(&mut self) -> Arc<Vec<(Vec<LocalTrack>, String)>> {
+        let key = (self.lib_version(), self.lib_filter.clone());
+        if let Some((k, v)) = &self.views.albums && *k == key { return v.clone() }
+        let mut albums: HashMap<String, Vec<LocalTrack>> = HashMap::new();
+        for t in self.filtered_tracks() { if !t.album.is_empty() { albums.entry(format!("{}|{}", norm(&t.album), norm(&main_artist(&t.artist)))).or_default().push(t) } }
+        let mut list: Vec<Vec<LocalTrack>> = albums.into_values().collect();
+        list.sort_by_cached_key(|a| norm(&a[0].album));
+        let v: Vec<(Vec<LocalTrack>, String)> = list.into_iter().map(|mut a| {
+            a.sort_by_key(|t| (t.disc_number, t.track_number));
+            let year = a.iter().map(|t| t.year).max().unwrap_or(0);
+            let sub = if year > 0 { format!("{} · {year}", main_artist(&a[0].artist)) } else { main_artist(&a[0].artist) };
+            (a, sub)
+        }).collect();
+        let v = Arc::new(v);
+        self.views.albums = Some((key, v.clone()));
+        v
+    }
+
+    fn artists_view(&mut self) -> Arc<Vec<(String, Vec<LocalTrack>)>> {
+        let key = (self.lib_version(), self.lib_filter.clone());
+        if let Some((k, v)) = &self.views.artists && *k == key { return v.clone() }
+        let mut by: std::collections::BTreeMap<String, (String, Vec<LocalTrack>)> = Default::default();
+        for t in self.filtered_tracks() { let a = main_artist(&t.artist); by.entry(norm(&a)).or_insert_with(|| (a, vec![])).1.push(t) }
+        let v = Arc::new(by.into_values().collect::<Vec<_>>());
+        self.views.artists = Some((key, v.clone()));
+        v
+    }
+
+    fn home_view(&mut self) -> Arc<HomeLists> {
+        let pins = self.core.settings.lock().unwrap().pins.clone();
+        let key = (self.lib_version(), pins);
+        if let Some((k, v)) = &self.views.home && *k == key { return v.clone() }
+        let v = {
+            let lib = self.core.lib.lock().unwrap();
+            let mut added: Vec<&LocalTrack> = lib.tracks.iter().collect();
+            added.sort_by_key(|t| -t.added_at);
+            let entry = |s: &PlayStat| Entry { id: s.id.clone(), title: s.title.clone(), artist: s.artist.clone(), dur: s.dur, thumb: s.thumb.clone(), at: 0 }.song();
+            (lib.recent(12).iter().map(entry).collect::<Vec<_>>(), lib.top(12).iter().map(entry).collect::<Vec<_>>(),
+             added.into_iter().take(12).map(|t| lib.display(t).song()).collect::<Vec<_>>(),
+             key.1.iter().filter_map(|id| lib.playlist(id).map(|p| (p.id.clone(), p.name.clone(), lib.songs_of(p)))).collect::<Vec<_>>())
+        };
+        let v = Arc::new(v);
+        self.views.home = Some((key, v.clone()));
+        v
+    }
+
+    /// Vide les listes en cache quand elles ont plus de 30 s (règles « ajoutés depuis », « pas écoutés depuis »).
+    fn expire_views(&mut self) {
+        if self.views.since.is_none_or(|t| t.elapsed().as_secs() >= 30) { self.views = LibViews { since: Some(std::time::Instant::now()), ..Default::default() } }
+    }
+
+    fn playlists_view(&mut self) -> Arc<Vec<(String, Vec<(Playlist, Vec<Song>)>)>> {
+        let key = self.lib_version();
+        if let Some((k, v)) = &self.views.playlists && *k == key { return v.clone() }
+        let v = {
+            let lib = self.core.lib.lock().unwrap();
+            let mut groups = vec![(String::new(), lib.playlists.iter().filter(|p| p.folder.is_empty()).map(|p| (p.clone(), lib.songs_of(p))).collect::<Vec<_>>())];
+            for f in lib.folders() { let ps = lib.playlists.iter().filter(|p| p.folder == f).map(|p| (p.clone(), lib.songs_of(p))).collect(); groups.push((f, ps)) }
+            groups
+        };
+        let v = Arc::new(v);
+        self.views.playlists = Some((key, v.clone()));
+        v
+    }
+
+    fn playlist_view(&mut self, id: &str) -> Option<Arc<(Playlist, Vec<Song>, Vec<Song>)>> {
+        let key = (self.lib_version(), id.to_string());
+        if let Some((k, v)) = &self.views.playlist && *k == key { return Some(v.clone()) }
+        let v = {
+            let lib = self.core.lib.lock().unwrap();
+            let p = lib.playlist(id)?.clone();
+            let songs = lib.songs_of(&p);
+            let missing: Vec<Song> = lib.missing(&songs).into_iter().filter(|s| s.youtube_id().is_some()).collect();
+            Arc::new((p, songs, missing))
+        };
+        self.views.playlist = Some((key, v.clone()));
+        Some(v)
+    }
+
+    fn group_view(&mut self, album: Option<&str>, artist: Option<&str>) -> Arc<(Vec<LocalTrack>, Vec<Song>)> {
+        let key = (self.lib_version(), album.map(String::from), artist.map(String::from));
+        if let Some((k, v)) = &self.views.group && *k == key { return v.clone() }
+        let mut tracks: Vec<LocalTrack> = self.core.lib.lock().unwrap().display_tracks().into_iter()
+            .filter(|t| album.is_none_or(|a| t.album == a) && artist.is_none_or(|a| main_artist(&t.artist) == a)).collect();
+        tracks.sort_by_cached_key(|t| (if artist.is_some() { norm(&t.album) } else { String::new() }, t.disc_number, t.track_number, norm(&t.title)));
+        let songs = tracks.iter().map(|t| t.song()).collect();
+        let v = Arc::new((tracks, songs));
+        self.views.group = Some((key, v.clone()));
+        v
+    }
+
+    fn mine_view(&mut self, artist: &str) -> Arc<Vec<Song>> {
+        let key = (self.lib_version(), artist.to_string());
+        if let Some((k, v)) = &self.views.mine && *k == key { return v.clone() }
+        let a = norm(artist);
+        let v: Vec<Song> = self.core.lib.lock().unwrap().display_tracks().into_iter().filter(|t| norm(&main_artist(&t.artist)) == a).map(|t| t.song()).collect();
+        let v = Arc::new(v);
+        self.views.mine = Some((key, v.clone()));
+        v
+    }
+
+    /// Une rangée de vignettes hors de l'écran : sa place est gardée, rien n'est dessiné ni calculé.
+    fn skip_row(ui: &mut Ui, h: f32) -> bool {
+        let r = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), h));
+        if ui.is_rect_visible(r) { return false }
+        ui.allocate_exact_size(r.size(), egui::Sense::hover());
+        true
     }
 
     /// Barre d'outils des pages de la bibliothèque : Lire, Aléatoire, filtre à droite.
@@ -890,7 +1033,8 @@ impl App {
     }
 
     fn page_songs(&mut self, ui: &mut Ui) {
-        let tracks = self.sorted_tracks();
+        let view = self.songs_view();
+        let (tracks, songs) = (&view.0, &view.1);
         let (bytes, total) = { let lib = self.core.lib.lock().unwrap(); (lib.total_bytes(), lib.tracks.len()) };
         let dur: i64 = tracks.iter().map(|t| t.duration_sec).sum();
         theme::page_title(ui, "Morceaux", &if total == 0 { String::new() } else { format!("{} · {} · {}", plural(tracks.len(), "morceau"), format_duration(dur), file_size(bytes)) });
@@ -899,48 +1043,38 @@ impl App {
             ui.vertical_centered(|ui| { if theme::secondary(ui, ic::FOLDER_OPEN, "Ouvrir le dossier").clicked() { let d = self.core.lib.lock().unwrap().music_dir.clone(); open_path(&d) } });
             return;
         }
-        let songs: Vec<Song> = tracks.iter().map(|t| t.song()).collect();
-        self.library_toolbar(ui, &songs, true);
+        self.library_toolbar(ui, songs, true);
         if songs.is_empty() { theme::empty_state(ui, ic::FUNNEL, "Aucun morceau ne correspond", "Change ou efface le filtre."); return }
-        self.track_table(ui, &songs, Table { album: true, sortable: true, ..Default::default() });
+        self.track_table(ui, songs, Table { album: true, sortable: true, ..Default::default() });
     }
 
     fn page_albums(&mut self, ui: &mut Ui) {
-        let mut albums: HashMap<String, Vec<LocalTrack>> = HashMap::new();
-        for t in self.filtered_tracks() { if !t.album.is_empty() { albums.entry(format!("{}|{}", norm(&t.album), norm(&main_artist(&t.artist)))).or_default().push(t) } }
-        let mut list: Vec<Vec<LocalTrack>> = albums.into_values().collect();
-        list.sort_by_key(|a| norm(&a[0].album));
+        let list = self.albums_view();
         theme::page_title(ui, "Albums", &if list.is_empty() { String::new() } else { plural(list.len(), "album") });
         self.library_toolbar(ui, &[], false);
         if list.is_empty() { theme::empty_state(ui, ic::VINYL_RECORD, "Aucun album", "Les albums apparaissent ici quand tes morceaux ont leurs infos d'album."); return }
         let (cols, w) = Self::grid_cols(ui, 160.0);
         for row in list.chunks(cols) {
-            ui.horizontal_top(|ui| {
+            if !Self::skip_row(ui, w + 44.0) { ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 22.0;
-                for a in row {
-                    let mut a = a.clone();
-                    a.sort_by_key(|t| (t.disc_number, t.track_number));
-                    let year = a.iter().map(|t| t.year).max().unwrap_or(0);
-                    let sub = if year > 0 { format!("{} · {year}", main_artist(&a[0].artist)) } else { main_artist(&a[0].artist) };
-                    let (open, play) = self.tile(ui, w, Art::Song(a[0].song()), false, &a[0].album, &sub, true);
+                for (a, sub) in row {
+                    let (open, play) = self.tile(ui, w, Art::Song(a[0].song()), false, &a[0].album, sub, true);
                     if open { self.go(Page::LocalAlbum(a[0].album.clone())) }
                     if play { self.play(a.iter().map(|t| t.song()).collect(), 0, false) }
                 }
-            });
+            }); }
             ui.add_space(16.0);
         }
     }
 
     fn page_artists(&mut self, ui: &mut Ui) {
-        let mut by: std::collections::BTreeMap<String, (String, Vec<LocalTrack>)> = Default::default();
-        for t in self.filtered_tracks() { let a = main_artist(&t.artist); by.entry(norm(&a)).or_insert_with(|| (a, vec![])).1.push(t) }
-        theme::page_title(ui, "Artistes", &if by.is_empty() { String::new() } else { plural(by.len(), "artiste") });
+        let list = self.artists_view();
+        theme::page_title(ui, "Artistes", &if list.is_empty() { String::new() } else { plural(list.len(), "artiste") });
         self.library_toolbar(ui, &[], false);
-        if by.is_empty() { theme::empty_state(ui, ic::MICROPHONE_STAGE, "Aucun artiste", "Tes artistes apparaissent ici dès que tu as des morceaux."); return }
-        let list: Vec<(String, Vec<LocalTrack>)> = by.into_values().collect();
+        if list.is_empty() { theme::empty_state(ui, ic::MICROPHONE_STAGE, "Aucun artiste", "Tes artistes apparaissent ici dès que tu as des morceaux."); return }
         let (cols, w) = Self::grid_cols(ui, 140.0);
         for row in list.chunks(cols) {
-            ui.horizontal_top(|ui| {
+            if !Self::skip_row(ui, w + 44.0) { ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 22.0;
                 for (a, tracks) in row {
                     let name = if a.is_empty() { "Artiste inconnu".to_string() } else { a.clone() };
@@ -948,16 +1082,14 @@ impl App {
                     if open { self.go(Page::LocalArtist(a.clone())) }
                     if play { self.play(tracks.iter().map(|t| t.song()).collect(), 0, true) }
                 }
-            });
+            }); }
             ui.add_space(16.0);
         }
     }
 
     fn page_local_group(&mut self, ui: &mut Ui, album: Option<&str>, artist: Option<&str>) {
-        let mut tracks: Vec<LocalTrack> = self.core.lib.lock().unwrap().display_tracks().into_iter()
-            .filter(|t| album.is_none_or(|a| t.album == a) && artist.is_none_or(|a| main_artist(&t.artist) == a)).collect();
-        tracks.sort_by_key(|t| (if artist.is_some() { norm(&t.album) } else { String::new() }, t.disc_number, t.track_number, norm(&t.title)));
-        let songs: Vec<Song> = tracks.iter().map(|t| t.song()).collect();
+        let view = self.group_view(album, artist);
+        let (tracks, songs) = (&view.0, &view.1);
         let title = album.or(artist).unwrap_or("");
         let dur: i64 = tracks.iter().map(|t| t.duration_sec).sum();
         let year = tracks.iter().map(|t| t.year).max().unwrap_or(0);
@@ -968,17 +1100,18 @@ impl App {
         let artist_id = tracks.iter().find(|t| !t.artist_id.is_empty()).map(|t| t.artist_id.clone());
         let aid = album_id.clone();
         let arid = artist_id.clone().filter(|_| artist.is_some());
-        let clicked = self.header(ui, art, if album.is_some() { "ALBUM" } else { "ARTISTE" }, title, &sub, &detail, &songs, &mut |app, ui| {
+        let clicked = self.header(ui, art, if album.is_some() { "ALBUM" } else { "ARTISTE" }, title, &sub, &detail, songs, &mut |app, ui| {
             if let Some(id) = &aid && theme::tool(ui, ic::GLOBE, "Album complet en ligne").clicked() { app.go(Page::Album(id.clone())) }
             if let Some(id) = &arid && theme::tool(ui, ic::GLOBE, "Page de l'artiste").clicked() { app.go(Page::Artist(id.clone())) }
         });
         if clicked && let Some(a) = tracks.first().map(|t| main_artist(&t.artist)) { self.go(Page::LocalArtist(a)) }
-        self.track_table(ui, &songs, Table { album: artist.is_some(), numbers: album.is_some(), ..Default::default() });
+        self.track_table(ui, songs, Table { album: artist.is_some(), numbers: album.is_some(), ..Default::default() });
     }
 
     fn page_playlists(&mut self, ui: &mut Ui) {
-        let (lists, folders, trash) = { let lib = self.core.lib.lock().unwrap(); (lib.playlists.clone(), lib.folders(), lib.trash.len()) };
-        theme::page_title(ui, "Playlists", &plural(lists.len(), "playlist"));
+        let groups = self.playlists_view();
+        let (count, trash) = { let lib = self.core.lib.lock().unwrap(); (lib.playlists.len(), lib.trash.len()) };
+        theme::page_title(ui, "Playlists", &plural(count, "playlist"));
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut self.new_name).hint_text("Nom de la nouvelle playlist").desired_width(240.0).margin(egui::vec2(8.0, 6.0)));
             if theme::primary(ui, ic::PLUS, "Créer").clicked() && !self.new_name.trim().is_empty() {
@@ -996,24 +1129,21 @@ impl App {
             });
         });
         ui.add_space(14.0);
-        let mut groups: Vec<(String, Vec<Playlist>)> = vec![(String::new(), lists.iter().filter(|p| p.folder.is_empty()).cloned().collect())];
-        for f in folders { groups.push((f.clone(), lists.iter().filter(|p| p.folder == f).cloned().collect())) }
         let (cols, w) = Self::grid_cols(ui, 160.0);
-        for (folder, ps) in groups {
+        for (folder, ps) in groups.iter() {
             if ps.is_empty() { continue }
             if !folder.is_empty() { self.section_head(ui, &format!("{}  {folder}", ic::FOLDER), None) }
             for row in ps.chunks(cols) {
-                ui.horizontal_top(|ui| {
+                if !Self::skip_row(ui, w + 44.0) { ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 22.0;
-                    for p in row {
-                        let songs = self.core.lib.lock().unwrap().songs_of(p);
+                    for (p, songs) in row {
                         let art = if p.is_favorites() { Art::Icon(ic::HEART) } else { songs.first().cloned().map(Art::Song).unwrap_or(Art::Icon(if p.is_smart() { ic::SPARKLE } else { ic::MUSIC_NOTES_SIMPLE })) };
                         let sub = if p.is_smart() { format!("Intelligente · {}", plural(songs.len(), "titre")) } else { plural(songs.len(), "titre") };
                         let (open, play) = self.tile(ui, w, art, false, &p.name, &sub, !songs.is_empty());
                         if open { self.go(Page::Playlist(p.id.clone())) }
-                        if play { self.play(songs, 0, false) }
+                        if play { self.play(songs.clone(), 0, false) }
                     }
-                });
+                }); }
                 ui.add_space(16.0);
             }
         }
@@ -1021,18 +1151,17 @@ impl App {
     }
 
     fn page_playlist(&mut self, ui: &mut Ui, id: &str) {
-        let Some(p) = self.core.lib.lock().unwrap().playlist(id).cloned() else { theme::empty_state(ui, ic::PLAYLIST, "Playlist introuvable", "Elle a peut-être été supprimée sur un autre appareil."); return };
-        let songs = self.core.lib.lock().unwrap().songs_of(&p);
+        let Some(view) = self.playlist_view(id) else { theme::empty_state(ui, ic::PLAYLIST, "Playlist introuvable", "Elle a peut-être été supprimée sur un autre appareil."); return };
+        let (p, songs, missing) = (&view.0, &view.1, &view.2);
         let total: i64 = songs.iter().map(|s| s.dur).sum();
         let art = if p.is_favorites() { Art::Icon(ic::HEART) } else { songs.first().cloned().map(Art::Song).unwrap_or(Art::Icon(if p.is_smart() { ic::SPARKLE } else { ic::MUSIC_NOTES_SIMPLE })) };
         let kind = if p.is_smart() { "PLAYLIST INTELLIGENTE" } else { "PLAYLIST" };
-        let (have, missing) = { let lib = self.core.lib.lock().unwrap(); (lib.ids(), lib.missing(&songs)) };
-        let missing: Vec<Song> = missing.into_iter().filter(|s| s.youtube_id().is_some()).collect();
         let pinned = self.core.settings.lock().unwrap().pins.contains(&p.id);
         let pp = p.clone();
-        let songs2 = songs.clone();
-        self.header(ui, art, kind, &p.name, &p.folder, &format!("{} titres · {}", songs.len(), format_duration(total)), &songs, &mut |app, ui| {
+        let songs2 = view.clone();
+        self.header(ui, art, kind, &p.name, &p.folder, &format!("{} titres · {}", songs.len(), format_duration(total)), songs, &mut |app, ui| {
             if !missing.is_empty() && theme::tool(ui, ic::DOWNLOAD_SIMPLE, &format!("Télécharger les {} manquants", missing.len())).clicked() {
+                let have = app.core.lib.lock().unwrap().ids();
                 let n = app.core.downloads.enqueue(missing.clone(), Some(pp.id.clone()), &have);
                 app.core.say(format!("{n} titre(s) à télécharger"));
             }
@@ -1050,7 +1179,7 @@ impl App {
                     if let Some(path) = rfd::FileDialog::new().set_file_name(format!("{}.m3u", pp.name)).save_file() {
                         let lib = app.core.lib.lock().unwrap();
                         let mut out = format!("#EXTM3U\n#PLAYLIST:{}\n", pp.name);
-                        for s in &songs2 {
+                        for s in &songs2.1 {
                             out += &format!("#EXTINF:{},{} - {}\n", s.dur, s.artist, s.title);
                             out += &lib.track(&s.id).map(|t| lib.path_of(t).display().to_string()).unwrap_or(format!("https://music.youtube.com/watch?v={}", s.id));
                             out.push('\n');
@@ -1104,7 +1233,7 @@ impl App {
             return;
         }
         let editable = !p.is_smart();
-        self.track_table(ui, &songs, Table { album: true, playlist: editable.then(|| p.id.clone()), reorder: editable, ..Default::default() });
+        self.track_table(ui, songs, Table { album: true, playlist: editable.then(|| p.id.clone()), reorder: editable, ..Default::default() });
         if editable { theme::footnote(ui, "Glisse un morceau pour changer sa place.") }
     }
 
@@ -1218,11 +1347,11 @@ impl App {
                         if let Some(Ok(pp)) = app.fetch_page(&key, move || Ok(OnlinePage { songs: youtube::next(None, Some(&r))?.0, ..Default::default() })) { app.play(pp.songs, 0, false) }
                     }
                 });
-                let mine: Vec<Song> = self.core.lib.lock().unwrap().display_tracks().into_iter().filter(|t| norm(&main_artist(&t.artist)) == norm(&p.title)).map(|t| t.song()).collect();
+                let mine = self.mine_view(&p.title);
                 if !mine.is_empty() {
                     let title = p.title.clone();
                     self.section_head(ui, "Sur ton ordinateur", Some(Page::LocalArtist(main_artist(&title))));
-                    let first: Vec<Song> = mine.into_iter().take(6).collect();
+                    let first: Vec<Song> = mine.iter().take(6).cloned().collect();
                     self.song_grid(ui, &first, 6);
                 }
                 for s in &p.shelves { self.shelf(ui, s) }
@@ -1273,7 +1402,7 @@ impl App {
             if theme::tool(ui, icon, label).clicked() { paused = !paused; *self.core.downloads.paused.lock().unwrap() = paused }
             if theme::tool(ui, ic::ARROWS_CLOCKWISE, "Réessayer les échecs").clicked() { self.core.downloads.retry_failed() }
             if !jobs.is_empty() && theme::danger(ui, ic::X, "Tout annuler").clicked() { self.core.downloads.clear() }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(RichText::new(format!("yt-dlp {}", self.core.tools.version())).size(11.0).color(theme::weak(ui))); });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(RichText::new(format!("yt-dlp {}", self.core.ytdlp_version())).size(11.0).color(theme::weak(ui))); });
         });
         if jobs.is_empty() { theme::empty_state(ui, ic::DOWNLOAD_SIMPLE, "Rien à télécharger", "Les titres que tu télécharges apparaissent ici pendant le téléchargement."); return }
         ui.add_space(6.0);
@@ -1438,14 +1567,14 @@ impl App {
                         if theme::thin_slider(ui, &mut v, 180.0).changed() { s.volume = v }
                     });
                     g.row("Sortie audio", "", |ui| {
-                        if self.outputs.is_empty() { self.outputs = crate::player::outputs() }
+                        if !self.outputs_loaded { self.refresh_outputs() }
                         let cur = if s.output.is_empty() { "Sortie du système".to_string() } else { s.output.clone() };
                         let r = egui::ComboBox::from_id_salt("sortie").selected_text(cur).width(240.0).show_ui(ui, |ui| {
                             ui.selectable_value(&mut s.output, String::new(), "Sortie du système");
                             for o in self.outputs.clone() { ui.selectable_value(&mut s.output, o.clone(), o); }
                         });
                         theme::named_by_row(ui, &r.response);
-                        if theme::icon_button(ui, ic::ARROWS_CLOCKWISE, 13.0, theme::weak(ui)).on_hover_text("Actualiser la liste").clicked() { self.outputs = crate::player::outputs() }
+                        if theme::icon_button(ui, ic::ARROWS_CLOCKWISE, 13.0, theme::weak(ui)).on_hover_text("Actualiser la liste").clicked() { self.refresh_outputs() }
                     });
                     g.toggle("Égaliseur de volume", "même niveau sonore pour tous les morceaux", &mut s.normalize);
                     g.slider("Balance", "", &mut s.balance, -1.0..=1.0, |v| if v.abs() < 0.02 { "Centre".into() } else if v < 0.0 { format!("G {:.0} %", -v * 100.0) } else { format!("D {:.0} %", v * 100.0) });
@@ -1540,7 +1669,7 @@ impl App {
                             }
                         }
                     });
-                    g.row("Outils de téléchargement", &format!("yt-dlp {}", self.core.tools.version()), |_| {});
+                    g.row("Outils de téléchargement", &format!("yt-dlp {}", self.core.ytdlp_version()), |_| {});
                     g.row("Code source", "github.com/TmzVQS/MeloDyx-Desktop", |ui| {
                         if theme::tool(ui, ic::ARROW_SQUARE_OUT, "Ouvrir").clicked() { ui.ctx().open_url(egui::OpenUrl::new_tab("https://github.com/TmzVQS/MeloDyx-Desktop")) }
                     });
@@ -1688,6 +1817,24 @@ impl App {
         s.muted = self.player.muted;
         s.volume = self.player.volume;
         self.settings_dirty = true;
+    }
+
+    /// Relit la liste des sorties audio en arrière-plan (une seule lecture à la fois).
+    fn refresh_outputs(&mut self) {
+        if self.outputs_rx.is_some() { return }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let core = self.core.clone();
+        std::thread::spawn(move || { let _ = tx.send(crate::player::outputs()); core.repaint() });
+        self.outputs_rx = Some(rx);
+    }
+
+    fn poll_outputs(&mut self) {
+        let Some(rx) = &self.outputs_rx else { return };
+        match rx.try_recv() {
+            Ok(v) => { self.outputs = v; self.outputs_loaded = true; self.outputs_rx = None }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.outputs_loaded = true; self.outputs_rx = None }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
     }
 
     fn set_output(&mut self, name: &str) {
@@ -1889,7 +2036,7 @@ impl App {
                 });
                 // Sortie audio
                 let r = theme::icon_button(ui, ic::SPEAKER_HIFI, 16.0, on(!self.player.output.is_empty())).on_hover_text("Sortie audio");
-                if r.clicked() { self.outputs = crate::player::outputs() }
+                if r.clicked() { self.refresh_outputs() }
                 let mut pick = None;
                 egui::Popup::menu(&r).show(|ui| {
                     ui.label(RichText::new("Sortie audio").color(weak).size(11.0));
@@ -2066,6 +2213,8 @@ impl App {
     fn ui_app(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.shortcuts(&ctx);
+        self.poll_outputs();
+        self.expire_views();
         self.drive_player();
         if self.player.playing || self.player.loading { ctx.request_repaint_after(std::time::Duration::from_millis(250)) }
         // Réglages modifiés en continu (volume, zoom) : enregistrés quand on lâche la souris

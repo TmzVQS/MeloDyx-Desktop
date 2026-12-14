@@ -128,6 +128,8 @@ pub struct Core {
     settings_path: PathBuf,
     /// Mise à jour de l'appli : disponible, en cours, ou erreur.
     pub maj: Mutex<crate::maj::Etat>,
+    /// Version de yt-dlp affichée : (date du fichier lue, version, lecture en cours).
+    ytdlp_version: Mutex<(Option<std::time::SystemTime>, String, bool)>,
 }
 
 impl Core {
@@ -145,7 +147,7 @@ impl Core {
             tools_status: Mutex::new(String::new()), pairing_key: Mutex::new(None), peer_states: Mutex::new(Default::default()),
             log: Mutex::new(vec![]), toast: Mutex::new(None), port: Mutex::new(0), ctx: Mutex::new(None), syncing: Mutex::new(false),
             discovered: Mutex::new(Default::default()), receiving: Mutex::new(()), busy_peers: Mutex::new(Default::default()), data_dir, settings_path,
-            maj: Mutex::new(Default::default()),
+            maj: Mutex::new(Default::default()), ytdlp_version: Mutex::new((None, String::new(), false)),
         });
         core.save_settings();
         core
@@ -154,6 +156,22 @@ impl Core {
     pub fn save_settings(&self) {
         let s = self.settings.lock().unwrap().clone();
         if let Ok(d) = serde_json::to_vec_pretty(&s) { let _ = std::fs::write(&self.settings_path, d); }
+    }
+
+    /// Version de yt-dlp pour l'affichage, sans jamais bloquer la fenêtre : lancer yt-dlp prend une demi-seconde,
+    /// elle est donc lue en arrière-plan, puis gardée tant que le fichier ne change pas (mise à jour quotidienne).
+    pub fn ytdlp_version(self: &Arc<Self>) -> String {
+        let modified = std::fs::metadata(self.tools.ytdlp()).and_then(|m| m.modified()).ok();
+        let mut cache = self.ytdlp_version.lock().unwrap();
+        if modified.is_none() || (cache.0 == modified) || cache.2 { return cache.1.clone() }
+        cache.2 = true;
+        let c = self.clone();
+        std::thread::spawn(move || {
+            let v = c.tools.version();
+            *c.ytdlp_version.lock().unwrap() = (modified, v, false);
+            c.repaint();
+        });
+        cache.1.clone()
     }
 
     pub fn say(&self, text: impl Into<String>) {

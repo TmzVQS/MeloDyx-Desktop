@@ -3,6 +3,7 @@
 
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, RichText, Stroke, TextStyle, Theme, Ui};
 use std::sync::Arc;
+use eframe::egui::epaint::text::Blob;
 
 pub use egui_phosphor::regular as ic;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -51,7 +52,16 @@ pub fn section(t: impl Into<String>) -> RichText { w(t, 700.0).size(18.0).strong
 /// Icône pleine (lecture, pause…), pour les commandes principales.
 pub fn filled(icon: &str, size: f32) -> RichText { RichText::new(icon).family(FontFamily::Name("phosphor-fill".into())).size(size) }
 
-fn system_font() -> Option<(Vec<u8>, u32)> {
+/// Fichier de police projeté en mémoire, sans copie : seules les pages des caractères dessinés sont lues, et elles
+/// restent partagées avec le cache du système (une police chinoise/japonaise fait 4 à 30 Mo).
+fn map_font(path: impl AsRef<std::path::Path>) -> Option<Blob> {
+    let f = std::fs::File::open(path).ok()?;
+    // Sûr en pratique : les polices du système ne sont pas réécrites sur place (une mise à jour pose un nouveau fichier)
+    let m = unsafe { memmap2::Mmap::map(&f) }.ok()?;
+    (m.len() > 0).then(|| Arc::new(m) as Blob)
+}
+
+fn system_font() -> Option<(Blob, u32)> {
     let candidates: &[&str] = if cfg!(target_os = "macos") {
         &["/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/HelveticaNeue.ttc"]
     } else if cfg!(windows) {
@@ -60,12 +70,26 @@ fn system_font() -> Option<(Vec<u8>, u32)> {
         &["/usr/share/fonts/truetype/inter/Inter-Variable.ttf", "/usr/share/fonts/opentype/inter/InterVariable.ttf",
           "/usr/share/fonts/cantarell/Cantarell-VF.otf", "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"]
     };
-    candidates.iter().find_map(|p| std::fs::read(p).ok().map(|d| (d, 0)))
+    candidates.iter().find_map(|p| map_font(p).map(|d| (d, 0)))
+        // Ailleurs (Fedora, Bazzite, Arch…) : la police sans empattement choisie dans le système, d'après fontconfig
+        .or_else(|| fc_match("sans-serif").and_then(|(p, i)| map_font(p).map(|d| (d, i))))
+}
+
+/// Linux : fichier de police que fontconfig donne pour un motif (« sans-serif », « sans-serif:charset=30af »).
+fn fc_match(pattern: &str) -> Option<(String, u32)> {
+    if cfg!(any(target_os = "macos", windows)) { return None }
+    let out = std::process::Command::new("fc-match").args(["-f", "%{file}\n%{index}", pattern]).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut lines = text.lines();
+    let file = lines.next()?.trim().to_string();
+    let index = lines.next().and_then(|i| i.trim().parse().ok()).unwrap_or(0);
+    let ext = file.rsplit('.').next().unwrap_or("").to_lowercase();
+    (out.status.success() && ["ttf", "otf", "ttc"].contains(&ext.as_str())).then_some((file, index))
 }
 
 /// Polices de secours du système pour les écritures que la police principale n'a pas (chinois, japonais,
 /// coréen, arabe, thaï…) : sans elles, ces titres s'affichaient en carrés vides. La première trouvée de chaque groupe.
-fn fallback_fonts() -> Vec<(String, Vec<u8>)> {
+fn fallback_fonts() -> Vec<(String, Blob)> {
     let groups: &[&[&str]] = if cfg!(target_os = "macos") {
         &[&["/System/Library/Fonts/Hiragino Sans GB.ttc", "/System/Library/Fonts/STHeiti Medium.ttc", "/System/Library/Fonts/STHeiti Light.ttc"],
           &["/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc", "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc"],
@@ -79,24 +103,32 @@ fn fallback_fonts() -> Vec<(String, Vec<u8>)> {
     } else {
         &[&["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-            "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc", "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"],
-          &["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf"]]
+            "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc", "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+            // Fedora, Bazzite
+            "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc", "/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc",
+            "/usr/share/fonts/google-droid-sans-fonts/DroidSansFallbackFull.ttf"],
+          &["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf"]]
     };
-    groups.iter().enumerate().filter_map(|(i, g)| g.iter().find_map(|p| std::fs::read(p).ok()).map(|d| (format!("secours{i}"), d))).collect()
+    let mut out: Vec<(String, Blob)> = groups.iter().enumerate().filter_map(|(i, g)| g.iter().find_map(map_font).map(|d| (format!("secours{i}"), d))).collect();
+    // Linux sans police chinoise/japonaise/coréenne aux emplacements connus : celle que fontconfig trouve pour « ク »
+    if !cfg!(any(target_os = "macos", windows)) && !out.iter().any(|(n, _)| n == "secours0")
+        && let Some(d) = fc_match("sans-serif:charset=30af").filter(|(_, i)| *i == 0).and_then(|(p, _)| map_font(p)) {
+        out.insert(0, ("secours0".into(), d));
+    }
+    out
 }
 
 pub fn install(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     if let Some((data, index)) = system_font() {
-        let mut fd = egui::FontData::from_owned(data);
-        fd.index = index;
-        fonts.font_data.insert("systeme".into(), Arc::new(fd));
+        fonts.font_data.insert("systeme".into(), Arc::new(egui::FontData::from_blob(data, index)));
         if let Some(f) = fonts.families.get_mut(&FontFamily::Proportional) { f.insert(0, "systeme".into()) }
     }
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     egui_phosphor::add_font_bytes_as_family(&mut fonts, "phosphor-fill", egui_phosphor::Variant::Fill.font_bytes());
     for (name, data) in fallback_fonts() {
-        fonts.font_data.insert(name.clone(), Arc::new(egui::FontData::from_owned(data)));
+        fonts.font_data.insert(name.clone(), Arc::new(egui::FontData::from_blob(data, 0)));
         for fam in [FontFamily::Proportional, FontFamily::Monospace] {
             if let Some(f) = fonts.families.get_mut(&fam) { f.push(name.clone()) }
         }

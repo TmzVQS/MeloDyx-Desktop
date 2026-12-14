@@ -193,25 +193,28 @@ impl Library {
 
     /// Fichiers ajoutés à la main dans le dossier, et fiches dont le fichier a disparu.
     pub fn scan(&mut self) -> usize {
+        // Dossier illisible (disque externe débranché, pas encore monté) : rien n'est retiré de la bibliothèque,
+        // sinon tous les morceaux disparaîtraient et reviendraient comme de nouveaux fichiers sans leur lien YouTube
+        let Ok(rd) = std::fs::read_dir(&self.music_dir) else { return 0 };
         let known: HashSet<String> = self.tracks.iter().map(|t| t.file_name.clone()).collect();
+        // Les noms lus une fois dans le dossier : pas d'accès disque par morceau pour savoir s'il est encore là
+        let mut present: HashSet<String> = HashSet::new();
         let mut added = 0;
-        if let Ok(rd) = std::fs::read_dir(&self.music_dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-                if known.contains(&name) || !AUDIO_EXT.contains(&ext.as_str()) || name.starts_with('.') { continue }
-                let mut t = read_tags(&p);
-                t.id = format!("{LOCAL_PREFIX}{}", hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(name.as_bytes())[..10]));
-                t.file_name = name;
-                t.added_at = now_ms();
-                self.tracks.push(t);
-                added += 1;
-            }
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            present.insert(name.clone());
+            let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if known.contains(&name) || !AUDIO_EXT.contains(&ext.as_str()) || name.starts_with('.') { continue }
+            let mut t = read_tags(&p);
+            t.id = format!("{LOCAL_PREFIX}{}", hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(name.as_bytes())[..10]));
+            t.file_name = name;
+            t.added_at = now_ms();
+            self.tracks.push(t);
+            added += 1;
         }
         let before = self.tracks.len();
-        let dir = self.music_dir.clone();
-        self.tracks.retain(|t| dir.join(&t.file_name).exists());
+        self.tracks.retain(|t| present.contains(&t.file_name));
         if added > 0 || before != self.tracks.len() { self.save_tracks() }
         added
     }
