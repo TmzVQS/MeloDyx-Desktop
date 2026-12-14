@@ -281,6 +281,18 @@ impl Core {
         self.save_settings();
     }
 
+    /// Empreinte de ce que cet ordinateur a à échanger (listes, historique, morceaux).
+    fn empreinte(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        serde_json::to_string(&self.export().to_json()).unwrap_or_default().hash(&mut h);
+        for t in &self.lib.lock().unwrap().tracks { t.file_name.hash(&mut h) }
+        h.finish()
+    }
+
+    /// Synchronisation régulière. Rien n'est échangé avec un appareil quand rien n'a changé ici depuis le dernier
+    /// échange réussi (ses propres changements, il les envoie lui-même), sauf une fois par heure par sécurité :
+    /// le téléphone n'est plus réveillé toutes les 5 minutes pour rien.
     pub fn sync_all(self: &Arc<Core>) {
         if !self.settings.lock().unwrap().sync_enabled { return }
         {
@@ -288,8 +300,13 @@ impl Core {
             if *s { return }
             *s = true;
         }
+        let e = self.empreinte();
         let peers = self.settings.lock().unwrap().peers.clone();
-        for p in peers { self.sync_with(&p) }
+        for p in peers {
+            let inchange = empreintes().lock().unwrap().get(&p.id) == Some(&e)
+                && now_ms() - p.last_sync.unwrap_or(0) < 60 * 60_000;
+            if !inchange { self.sync_with(&p) }
+        }
         *self.syncing.lock().unwrap() = false;
     }
 
@@ -321,6 +338,8 @@ impl Core {
                 if let Some(x) = s.peers.iter_mut().find(|x| x.id == p.id) { x.last_sync = Some(now_ms()) }
                 drop(s);
                 self.save_settings();
+                let e = self.empreinte();
+                empreintes().lock().unwrap().insert(p.id.clone(), e);
                 // Ce qui manque encore dans les playlists à télécharger : par internet si c'est permis
                 if self.settings.lock().unwrap().source != "wifi" { self.download_missing_from_playlists(); }
                 PeerState::Ok(now_ms())
@@ -521,4 +540,10 @@ impl SyncHost for HostRef {
         self.0.save_settings();
         self.0.repaint();
     }
+}
+
+/// Empreinte au dernier échange réussi, par appareil (voir [`Core::sync_all`]).
+fn empreintes() -> &'static Mutex<std::collections::HashMap<String, u64>> {
+    static E: std::sync::OnceLock<Mutex<std::collections::HashMap<String, u64>>> = std::sync::OnceLock::new();
+    E.get_or_init(Default::default)
 }
