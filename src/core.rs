@@ -247,7 +247,12 @@ impl Core {
                     let work = c2.data_dir.join("telechargements");
                     let r = c2.downloads.run(&c2.tools, &song, format, &music, &work);
                     match r {
-                        Ok(t) => { c2.lib.lock().unwrap().add_track(t); c2.downloads.finished(&song.id, Ok(())) }
+                        Ok(t) => {
+                            c2.lib.lock().unwrap().add_track(t);
+                            c2.downloads.finished(&song.id, Ok(()));
+                            // Demandé par un téléphone : il l'aura tout de suite, sans attendre la synchro des 5 minutes
+                            if demandes().lock().unwrap().remove(&song.id) { c2.sync_soon() }
+                        }
                         Err(e) => c2.downloads.finished(&song.id, Err(e)),
                     }
                     c2.repaint();
@@ -363,6 +368,22 @@ impl Core {
         serde_json::to_string(&self.export().to_json()).unwrap_or_default().hash(&mut h);
         for t in &self.lib.lock().unwrap().tracks { t.file_name.hash(&mut h) }
         h.finish()
+    }
+
+    /// Synchronisation dans quelques secondes (regroupe les morceaux téléchargés à la suite) ; attend la fin
+    /// d'un échange en cours plutôt que de l'abandonner.
+    pub fn sync_soon(self: &Arc<Core>) {
+        static PREVU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if PREVU.swap(true, std::sync::atomic::Ordering::SeqCst) { return }
+        let c = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(10));
+            while *c.syncing.lock().unwrap() { std::thread::sleep(Duration::from_secs(5)) }
+            PREVU.store(false, std::sync::atomic::Ordering::SeqCst);
+            // Échange forcé, même si rien n'a changé ici (le téléphone attend ces morceaux)
+            empreintes().lock().unwrap().clear();
+            c.sync_all();
+        });
     }
 
     /// Synchronisation régulière. Rien n'est échangé avec un appareil quand rien n'a changé ici depuis le dernier
@@ -592,7 +613,11 @@ impl SyncHost for HostRef {
         true
     }
     fn fetch_for_peer(&self, songs: Vec<Song>) {
+        let total = songs.len();
         let songs = self.0.lib.lock().unwrap().missing(&songs);
+        // Déjà tous ici : à envoyer tout de suite
+        if songs.len() < total { self.0.sync_soon() }
+        demandes().lock().unwrap().extend(songs.iter().map(|s| s.id.clone()));
         self.0.enqueue(songs);
     }
     fn log(&self, line: String) { self.0.note(line) }
@@ -615,6 +640,12 @@ impl SyncHost for HostRef {
         self.0.save_settings();
         self.0.repaint();
     }
+}
+
+/// Morceaux téléchargés à la demande d'un téléphone (voir `fetch_for_peer`).
+fn demandes() -> &'static Mutex<std::collections::HashSet<String>> {
+    static D: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    D.get_or_init(Default::default)
 }
 
 /// Empreinte au dernier échange réussi, par appareil (voir [`Core::sync_all`]).
