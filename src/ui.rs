@@ -71,6 +71,10 @@ pub struct App {
     settings_dirty: bool,
     maj_check: Arc<Mutex<String>>,
     views: LibViews,
+    /// Zone du contenu (à droite de la barre latérale), pour centrer le mini-lecteur flottant.
+    content_rect: egui::Rect,
+    /// Artiste choisi dans la liste de la page Artistes.
+    artist_sel: Option<String>,
 }
 
 /// Image d'une vignette ou d'un en-tête.
@@ -78,7 +82,7 @@ enum Art { Song(Song), Url(String), Icon(&'static str), Name(String) }
 
 /// Options d'un tableau de morceaux.
 #[derive(Default, Clone)]
-struct Table { album: bool, sortable: bool, numbers: bool, reorder: bool, playlist: Option<String> }
+struct Table { album: bool, sortable: bool, numbers: bool, reorder: bool, playlist: Option<String>, compact: bool }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum SortBy { Added, Title, Artist, Album, Duration, Plays }
@@ -104,10 +108,15 @@ struct LibViews {
     group: Option<((u64, Option<String>, Option<String>), Arc<(Vec<LocalTrack>, Vec<Song>)>)>,
     /// Page d'un artiste en ligne : ses morceaux déjà sur l'ordinateur.
     mine: Option<((u64, String), Arc<Vec<Song>>)>,
+    /// Nombre d'écoutes par morceau (colonne « Lectures »).
+    plays: Option<(u64, Arc<HashMap<String, usize>>)>,
+    /// Playlists de la barre latérale : id, nom, intelligente, favoris, premier titre (pour la pochette).
+    sidebar: Option<(u64, Arc<SidebarLists>)>,
     /// Les playlists intelligentes dépendent aussi de la date : listes refaites au moins toutes les 30 s.
     since: Option<std::time::Instant>,
 }
 
+type SidebarLists = Vec<(String, String, bool, bool, Option<Song>)>;
 type HomeLists = (Vec<Song>, Vec<Song>, Vec<Song>, Vec<(String, String, Vec<Song>)>);
 
 impl App {
@@ -143,7 +152,7 @@ impl App {
             pairing: None, pair_input: String::new(), import_link: String::new(), import_text: String::new(), import_name: String::new(),
             new_name: String::new(), rename: None, recap_period: 1, dups: None, status: String::new(), selected: HashSet::new(), edit: None,
             media: Default::default(), sort: (SortBy::Added, false), settings_tab: 0, show_shortcuts: false, outputs: vec![], outputs_rx: None, outputs_loaded: false, title_shown: String::new(),
-            focus_search: false, settings_dirty: false, maj_check: Default::default(), views: Default::default(),
+            focus_search: false, settings_dirty: false, maj_check: Default::default(), views: Default::default(), content_rect: egui::Rect::NOTHING, artist_sel: None,
         };
         if app.player.current().is_some() { app.pending_load = Some((app.player.index, play_on_start, app.player.restore_position())) }
         app
@@ -313,11 +322,6 @@ impl App {
         if url.is_empty() { theme::placeholder(ui, rect, rounding, ic::MUSIC_NOTE) } else { egui::Image::new(url).corner_radius(r).paint_at(ui, rect) }
     }
 
-    fn cover(&mut self, ui: &mut Ui, song: &Song, size: f32) {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-        self.cover_at(ui, rect, song, (size / 8.0).max(4.0));
-    }
-
     fn art_at(&mut self, ui: &mut Ui, rect: egui::Rect, art: &Art, rounding: f32) {
         match art {
             Art::Song(s) => self.cover_at(ui, rect, s, rounding),
@@ -368,6 +372,7 @@ impl App {
 
     /// Tableau de morceaux façon Musique : colonnes, lignes alternées, double-clic pour lire, glisser pour réordonner.
     fn track_table(&mut self, ui: &mut Ui, songs: &[Song], o: Table) {
+        if o.compact { return self.song_list(ui, songs, o) }
         let row_h = 40.0;
         let w = ui.available_width();
         let (num_w, fav_w, dur_w, menu_w) = (38.0, 26.0, 56.0, 30.0);
@@ -434,21 +439,22 @@ impl App {
             }
             // Titre avec pochette
             let tc = cell(1, title_w);
-            let cov = egui::Rect::from_min_size(egui::pos2(tc.left(), tc.center().y - 15.0), egui::vec2(30.0, 30.0));
-            self.cover_at(ui, cov, song, 4.0);
+            // Pistes d'un album (numérotées) : pas de pochette, comme dans Musique
+            let cov = if o.numbers { egui::Rect::from_min_size(egui::pos2(tc.left() - 10.0, tc.center().y), egui::vec2(0.0, 0.0)) } else { egui::Rect::from_min_size(egui::pos2(tc.left(), tc.center().y - 15.0), egui::vec2(30.0, 30.0)) };
+            if !o.numbers { self.cover_at(ui, cov, song, 4.0); }
             let title = local.as_ref().map(|t| t.title.clone()).unwrap_or(song.title.clone());
             let artist = local.as_ref().map(|t| t.artist.clone()).unwrap_or(song.artist.clone());
             let album = local.as_ref().map(|t| t.album.clone()).unwrap_or(song.album.clone());
             let badge = if queued { Some((ic::DOWNLOAD_SIMPLE, accent())) } else if local.is_none() && song.youtube_id().is_some() { Some((ic::CLOUD, weak)) } else { None };
             let tx = egui::Rect::from_min_max(egui::pos2(cov.right() + 10.0, tc.top()), egui::pos2(tc.right() - if badge.is_some() { 26.0 } else { 8.0 }, tc.bottom()));
-            theme::paint_text(ui, tx, theme::w(&title, 560.0).size(13.0), if current { accent() } else { theme::ink(ui) });
+            theme::paint_text(ui, tx, RichText::new(&title).size(13.0), if current { accent() } else { theme::ink(ui) });
             if let Some((b, c)) = badge { ui.painter().text(egui::pos2(tc.right() - 14.0, tc.center().y), egui::Align2::CENTER_CENTER, b, egui::FontId::proportional(13.0), c); }
             theme::paint_text(ui, cell(2, artist_w).shrink2(egui::vec2(4.0, 0.0)), RichText::new(&artist).size(12.5), weak);
             if album_w > 0.0 { theme::paint_text(ui, cell(3, album_w).shrink2(egui::vec2(4.0, 0.0)), RichText::new(&album).size(12.5), weak); }
             if fav { ui.painter().text(cell(4, fav_w).center(), egui::Align2::CENTER_CENTER, ic::HEART, egui::FontId::new(12.0, fill.clone()), accent()); }
             let d = local.as_ref().map(|t| t.duration_sec).unwrap_or(song.dur);
             if d > 0 { theme::paint_text(ui, cell(5, dur_w).shrink2(egui::vec2(4.0, 0.0)), RichText::new(format_duration(d)).size(12.0), weak); }
-            if hot { ui.painter().text(menu_rect.center(), egui::Align2::CENTER_CENTER, ic::DOTS_THREE, egui::FontId::proportional(18.0), weak); }
+            if hot { theme::dots(ui, menu_rect.center(), theme::tint(), 1.6); }
             // Glisser pour réordonner
             if o.reorder {
                 resp.dnd_set_drag_payload(i);
@@ -473,6 +479,101 @@ impl App {
             }
         }
         if let Some((from, to)) = moved && let Some(pid) = &o.playlist { self.core.lib.lock().unwrap().move_entry(pid, from, to) }
+    }
+
+    /// Liste « Morceaux » de la bibliothèque, comme dans Musique : lignes fines alternées, sans pochette, colonnes
+    /// séparées par un filet, « ••• » de couleur sur chaque ligne ; clic pour choisir, double-clic pour lire.
+    fn song_list(&mut self, ui: &mut Ui, songs: &[Song], o: Table) {
+        let row_h = 24.0;
+        let w = ui.available_width();
+        let (gut, dots_w, dur_w, year_w, fav_w, plays_w) = (24.0, 30.0, 56.0, 56.0, 28.0, 70.0);
+        let rest = (w - gut - dots_w - dur_w - year_w - fav_w - plays_w).max(240.0);
+        let (title_w, artist_w, album_w) = (rest * 0.40, rest * 0.30, rest * 0.30);
+        // Bords gauches des colonnes : titre, •••, durée, artiste, album, année, favori, lectures
+        let mut xs = [0.0f32; 8];
+        let widths = [title_w, dots_w, dur_w, artist_w, album_w, year_w, fav_w, plays_w];
+        let mut x = gut;
+        for k in 0..8 { xs[k] = x; x += widths[k]; }
+        let plays = self.plays_view();
+        let ink = theme::ink(ui);
+        let weak = theme::weak(ui);
+        // En-tête : libellés, filets verticaux, clic pour trier
+        let (hr, _) = ui.allocate_exact_size(egui::vec2(w, 24.0), egui::Sense::hover());
+        let heads: [(&str, Option<SortBy>, usize); 8] = [("Titre", Some(SortBy::Title), 0), ("", None, 1), ("Durée", Some(SortBy::Duration), 2), ("Artiste", Some(SortBy::Artist), 3),
+            ("Album", Some(SortBy::Album), 4), ("Année", None, 5), (ic::HEART, None, 6), ("Lectures", Some(SortBy::Plays), 7)];
+        let sep = theme::hairline(ui);
+        for (label, by, k) in heads {
+            let r = egui::Rect::from_min_size(egui::pos2(hr.left() + xs[k], hr.top()), egui::vec2(widths[k], hr.height()));
+            if k != 1 { ui.painter().vline(r.left(), r.y_range().shrink(5.0), sep); }
+            let active = o.sortable && by.is_some_and(|b| self.sort.0 == b);
+            let mut text = label.to_string();
+            if active { text = format!("{text} {}", if self.sort.1 { ic::CARET_UP } else { ic::CARET_DOWN }) }
+            theme::paint_text(ui, r.shrink2(egui::vec2(8.0, 0.0)), RichText::new(text).size(12.5), ink);
+            if o.sortable && let Some(by) = by {
+                let resp = ui.interact(r, ui.scope_id().with(("tri", label)), egui::Sense::click());
+                if resp.clicked() { self.sort = if self.sort.0 == by { (by, !self.sort.1) } else { (by, by != SortBy::Added) } }
+            }
+        }
+        ui.painter().hline(hr.x_range(), hr.bottom(), sep);
+        let n = songs.len();
+        let (body, _) = ui.allocate_exact_size(egui::vec2(w, row_h * n as f32), egui::Sense::hover());
+        let clip = ui.clip_rect();
+        let first = (((clip.top() - body.top()) / row_h).floor().max(0.0) as usize).min(n);
+        let last = ((((clip.bottom() - body.top()) / row_h).ceil().max(0.0)) as usize).min(n);
+        let cur_id = self.player.current().map(|c| c.song.id.clone());
+        let playing = self.player.playing;
+        let fill = egui::FontFamily::Name("phosphor-fill".into());
+        let mut action: Option<(usize, bool)> = None;
+        for i in first..last {
+            let song = &songs[i];
+            let r = egui::Rect::from_min_size(egui::pos2(body.left(), body.top() + i as f32 * row_h), egui::vec2(w, row_h));
+            let id = ui.scope_id().with(("ligne", i, &song.id));
+            let resp = ui.interact(r, id, egui::Sense::click());
+            let (local, fav, queued) = {
+                let lib = self.core.lib.lock().unwrap();
+                (lib.track(&song.id).map(|t| lib.display(t)), lib.is_favorite(&song.id), self.core.downloads.is_queued(&song.id))
+            };
+            let current = cur_id.as_deref() == Some(song.id.as_str());
+            let selected = self.selected.contains(&song.id);
+            let cell = |k: usize| egui::Rect::from_min_size(egui::pos2(r.left() + xs[k], r.top()), egui::vec2(widths[k], row_h)).shrink2(egui::vec2(8.0, 0.0));
+            let dots_rect = egui::Rect::from_center_size(egui::pos2(r.left() + xs[1] + dots_w / 2.0, r.center().y), egui::vec2(26.0, 20.0));
+            let menu = ui.interact(dots_rect, id.with("menu"), egui::Sense::click());
+            let p = ui.painter();
+            if selected { p.rect_filled(r, 5, theme::tint()); }
+            else if resp.hovered() || menu.hovered() { p.rect_filled(r, 0, theme::hover_fill(ui)); }
+            else if i % 2 == 1 { p.rect_filled(r, 0, theme::stripe_fill(ui)); }
+            let (tc, sc) = if selected { (Color32::WHITE, Color32::WHITE) } else { (if current { accent() } else { ink }, ink) };
+            let gc = egui::pos2(r.left() + gut / 2.0 + 2.0, r.center().y);
+            if current { p.text(gc, egui::Align2::CENTER_CENTER, if playing { ic::SPEAKER_HIGH } else { ic::SPEAKER_NONE }, egui::FontId::new(12.0, fill.clone()), if selected { Color32::WHITE } else { accent() }); }
+            else if queued { p.text(gc, egui::Align2::CENTER_CENTER, ic::DOWNLOAD_SIMPLE, egui::FontId::proportional(12.0), if selected { Color32::WHITE } else { accent() }); }
+            let title = local.as_ref().map(|t| t.title.clone()).unwrap_or(song.title.clone());
+            let artist = local.as_ref().map(|t| t.artist.clone()).unwrap_or(song.artist.clone());
+            let album = local.as_ref().map(|t| t.album.clone()).unwrap_or(song.album.clone());
+            let year = local.as_ref().map(|t| t.year).unwrap_or(0);
+            let d = local.as_ref().map(|t| t.duration_sec).unwrap_or(song.dur);
+            theme::paint_text(ui, cell(0), RichText::new(&title).size(13.0), tc);
+            theme::dots(ui, dots_rect.center(), if selected { Color32::WHITE } else { theme::tint() }, 1.6);
+            if d > 0 { theme::paint_text(ui, cell(2), RichText::new(format_duration(d)).size(13.0), sc); }
+            theme::paint_text(ui, cell(3), RichText::new(&artist).size(13.0), sc);
+            theme::paint_text(ui, cell(4), RichText::new(&album).size(13.0), sc);
+            if year > 0 { theme::paint_text(ui, cell(5), RichText::new(year.to_string()).size(13.0), sc); }
+            if fav { ui.painter().text(cell(6).center(), egui::Align2::CENTER_CENTER, ic::HEART, egui::FontId::new(12.0, fill.clone()), if selected { Color32::WHITE } else { accent() }); }
+            let np = plays.get(&song.id).copied().unwrap_or(0);
+            if np > 0 { ui.painter().text(cell(7).right_center(), egui::Align2::RIGHT_CENTER, np.to_string(), egui::FontId::proportional(13.0), sc); }
+            let _ = weak;
+            let pl = o.playlist.clone();
+            egui::Popup::menu(&menu).show(|ui| self.song_menu(ui, song, local.as_ref(), pl.as_deref()));
+            resp.context_menu(|ui| self.song_menu(ui, song, local.as_ref(), pl.as_deref()));
+            if resp.double_clicked() { action = Some((i, true)) } else if resp.clicked() { action = Some((i, false)) }
+        }
+        if let Some((i, play)) = action {
+            if play { self.play(songs.to_vec(), i, false) }
+            else {
+                let id = songs[i].id.clone();
+                if !ui.input(|i| i.modifiers.command) { self.selected.clear() }
+                if !self.selected.remove(&id) { self.selected.insert(id); }
+            }
+        }
     }
 
     fn song_menu(&mut self, ui: &mut Ui, song: &Song, local: Option<&LocalTrack>, playlist: Option<&str>) {
@@ -538,34 +639,45 @@ impl App {
     /// Vignette (album, playlist, artiste) : image, titre, sous-titre ; bouton de lecture au survol.
     /// Renvoie (ouvrir, lire).
     fn tile(&mut self, ui: &mut Ui, w: f32, art: Art, round: bool, title: &str, sub: &str, playable: bool) -> (bool, bool) {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, w + 44.0), egui::Sense::click());
+        // Comme Musique : pochette aux coins peu arrondis bordée d'un filet, titre sur deux lignes au plus, artiste en gris
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, w + 54.0), egui::Sense::click());
         if !ui.is_rect_visible(rect) { return (false, false) }
         let img = egui::Rect::from_min_size(rect.min, egui::vec2(w, w));
-        let rr = if round { w / 2.0 } else { 9.0 };
-        theme::shadow(ui, img.shrink(6.0), rr);
+        let rr = if round { w / 2.0 } else { 7.0 };
         self.art_at(ui, img, &art, rr);
+        if !round { ui.painter().rect_stroke(img, rr, egui::Stroke::new(1.0, Color32::from_black_alpha(22)), egui::StrokeKind::Inside); }
         let mut play = false;
         if resp.hovered() || resp.contains_pointer() {
-            ui.painter().rect_filled(img, rr, Color32::from_black_alpha(36));
+            ui.painter().rect_filled(img, rr, Color32::from_black_alpha(46));
             if playable {
-                let c = if round { egui::pos2(img.center().x, img.bottom() - 26.0) } else { img.left_bottom() + egui::vec2(26.0, -26.0) };
-                let br = egui::Rect::from_center_size(c, egui::vec2(36.0, 36.0));
+                let c = if round { egui::pos2(img.center().x, img.bottom() - 24.0) } else { img.left_bottom() + egui::vec2(24.0, -24.0) };
+                let br = egui::Rect::from_center_size(c, egui::vec2(32.0, 32.0));
                 let b = ui.interact(br, ui.scope_id().with(("tuile", title, sub)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                ui.painter().circle_filled(c, if b.hovered() { 19.0 } else { 17.0 }, accent());
-                ui.painter().text(c + egui::vec2(1.0, 0.0), egui::Align2::CENTER_CENTER, ic::PLAY, egui::FontId::new(16.0, egui::FontFamily::Name("phosphor-fill".into())), Color32::WHITE);
+                ui.painter().circle_filled(c, 16.0, Color32::from_rgba_unmultiplied(60, 60, 60, if b.hovered() { 230 } else { 170 }));
+                ui.painter().text(c + egui::vec2(1.0, 0.0), egui::Align2::CENTER_CENTER, ic::PLAY, egui::FontId::new(14.0, egui::FontFamily::Name("phosphor-fill".into())), Color32::WHITE);
                 play = b.clicked();
             }
         }
-        let align = |r: egui::Rect| if round { egui::Rect::from_center_size(r.center(), egui::vec2(r.width(), r.height())) } else { r };
-        let tr = align(egui::Rect::from_min_size(egui::pos2(img.left(), img.bottom() + 7.0), egui::vec2(w, 18.0)));
-        theme::paint_text(ui, tr, theme::w(title, 590.0).size(13.0), theme::ink(ui));
-        if !sub.is_empty() { theme::paint_text(ui, egui::Rect::from_min_size(egui::pos2(img.left(), img.bottom() + 25.0), egui::vec2(w, 16.0)), RichText::new(sub).size(11.5), theme::weak(ui)); }
+        let ink = theme::ink(ui);
+        let mut job = egui::text::LayoutJob::default();
+        RichText::new(title).size(12.5).color(ink).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
+        job.wrap = egui::text::TextWrapping { max_width: w, max_rows: 2, break_anywhere: false, overflow_character: Some('…') };
+        if round { job.halign = egui::Align::Center; }
+        let g = ui.painter().layout_job(job);
+        let gh = g.size().y;
+        let tx = if round { img.center().x } else { img.left() };
+        ui.painter().galley(egui::pos2(tx, img.bottom() + 7.0), g, ink);
+        if !sub.is_empty() {
+            let sr = egui::Rect::from_min_size(egui::pos2(img.left(), img.bottom() + 8.0 + gh), egui::vec2(w, 16.0));
+            if round { ui.painter().text(sr.center(), egui::Align2::CENTER_CENTER, sub, egui::FontId::proportional(12.0), theme::weak(ui)); }
+            else { theme::paint_text(ui, sr, RichText::new(sub).size(12.0), theme::weak(ui)); }
+        }
         (resp.clicked() && !play, play)
     }
 
     /// Grille de vignettes qui remplit la largeur ; renvoie (colonnes, largeur d'une vignette).
     fn grid_cols(ui: &Ui, min: f32) -> (usize, f32) {
-        let gap = 22.0;
+        let gap = 20.0;
         let avail = ui.available_width();
         let cols = ((avail + gap) / (min + gap)).floor().max(1.0) as usize;
         (cols, ((avail - gap * (cols as f32 - 1.0)) / cols as f32).min(min * 1.4))
@@ -591,17 +703,17 @@ impl App {
         }
     }
 
+    /// Titre de rubrique ; s'il mène à une page, suivi d'un chevron et cliquable (« Écoutés récemment › »).
     fn section_head(&mut self, ui: &mut Ui, t: &str, more: Option<Page>) {
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.label(theme::section(t));
-            if let Some(p) = more {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("Tout afficher").color(accent())).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { self.go(p) }
-                });
+        ui.add_space(18.0);
+        match more {
+            Some(p) => {
+                let r = ui.add(egui::Label::new(theme::section(format!("{t}  {}", ic::CARET_RIGHT))).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if r.clicked() { self.go(p) }
             }
-        });
-        ui.add_space(4.0);
+            None => { ui.label(theme::section(t)); }
+        }
+        ui.add_space(6.0);
     }
 
     fn shelf(&mut self, ui: &mut Ui, s: &youtube::Shelf) {
@@ -618,6 +730,20 @@ impl App {
                 });
             });
         }
+    }
+
+    /// Étagère horizontale de pochettes (comme « Écoutés récemment » dans Musique) ; un clic lance la lecture.
+    fn song_shelf(&mut self, ui: &mut Ui, id: &str, songs: &[Song]) {
+        egui::ScrollArea::horizontal().id_salt(("etagere", id)).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 20.0;
+                for (i, s) in songs.iter().enumerate() {
+                    let (title, artist) = self.core.lib.lock().unwrap().display_of(&s.id).map(|t| (t.title, t.artist)).unwrap_or((s.title.clone(), s.artist.clone()));
+                    let (open, play) = self.tile(ui, 170.0, Art::Song(s.clone()), false, &title, &artist, true);
+                    if open || play { self.play(songs.to_vec(), i, false) }
+                }
+            });
+        });
     }
 
     /// Morceaux en colonnes (2 ou 3 selon la largeur).
@@ -668,7 +794,8 @@ impl App {
     fn page_home(&mut self, ui: &mut Ui) {
         use chrono::Timelike;
         let h = chrono::Local::now().hour();
-        theme::page_title(ui, "Accueil", if h < 5 || h >= 18 { "Bonsoir" } else { "Bonjour" });
+        let _ = h;
+        theme::page_title(ui, "Accueil", "");
         let lists = self.home_view();
         let (recent, top, added, pins) = &*lists;
         if !pins.is_empty() {
@@ -683,13 +810,11 @@ impl App {
                 }
             });
         }
-        for (title, list) in [("Écoutés récemment", recent), ("Tes plus écoutés", top), ("Derniers ajouts", added)] {
+        for (title, list, more) in [("Écoutés récemment", recent, Some(Page::Recap)), ("Tes plus écoutés", top, Some(Page::Recap)), ("Derniers ajouts", added, Some(Page::Songs))] {
             if list.is_empty() { continue }
-            self.section_head(ui, title, None);
-            self.song_grid(ui, list, 12);
+            self.section_head(ui, title, more);
+            self.song_shelf(ui, title, list);
         }
-        ui.add_space(10.0);
-        if theme::tool(ui, ic::CHART_BAR, "Ton récap d'écoute").clicked() { self.go(Page::Recap) }
         match self.fetch_page("home", || youtube::page("FEmusic_home", None)) {
             Some(Ok(p)) => for s in &p.shelves { self.shelf(ui, s) },
             Some(Err(e)) => { ui.add_space(10.0); ui.label(RichText::new(format!("{}  YouTube Music indisponible : {e}", ic::CLOUD_SLASH)).color(theme::weak(ui))); }
@@ -699,37 +824,24 @@ impl App {
 
     fn page_search(&mut self, ui: &mut Ui) {
         if self.submitted.is_empty() {
-            theme::page_title(ui, "Explorer", "");
-            ui.add_space(4.0);
-            let r = theme::search_field(ui, &mut self.query, "Titre, artiste, album, ou lien YouTube, Spotify, Deezer, Apple Music", ui.available_width().min(620.0), "recherche-page");
-            if self.focus_search { r.request_focus(); self.focus_search = false }
-            if r.changed() && !self.query.contains("://") && !self.query.trim().is_empty() {
-                let (q, cache, core) = (self.query.clone(), self.cache.clone(), self.core.clone());
-                std::thread::spawn(move || { let s = youtube::suggestions(&q); cache.lock().unwrap().suggestions = s; core.repaint() });
-            }
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { self.submit_search() }
+            // Le champ de recherche est dans la barre d'outils, en haut au centre (comme Musique)
+            ui.add_space(14.0);
             if !self.query.trim().is_empty() {
                 let sugg = self.cache.lock().unwrap().suggestions.clone();
-                ui.add_space(4.0);
+                if !sugg.is_empty() { ui.label(theme::section("Suggestions")); ui.add_space(4.0); }
                 for s in sugg.into_iter().take(8) {
-                    if ui.add(egui::Button::new(format!("{}   {s}", ic::MAGNIFYING_GLASS)).frame(false)).clicked() { self.query = s; self.submit_search() }
+                    if ui.add(egui::Button::new(RichText::new(format!("{}   {s}", ic::MAGNIFYING_GLASS)).size(14.0)).frame(false)).clicked() { self.query = s; self.submit_search() }
                 }
+                ui.add_space(10.0);
             }
-            ui.add_space(18.0);
-            let cards = [(ic::MASK_HAPPY, "Humeurs et genres", "FEmusic_moods_and_genres", 5), (ic::TREND_UP, "Classements", "FEmusic_charts", 0), (ic::SPARKLE, "Nouveautés", "FEmusic_new_releases", 6)];
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(14.0, 14.0);
-                for (icon, label, id, color) in cards {
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(230.0, 96.0), egui::Sense::click());
-                    let c = theme::ACCENTS[color].2;
-                    let fill = if resp.hovered() { theme::lerp_color(c, Color32::BLACK, 0.1) } else { c };
-                    theme::shadow(ui, rect.shrink(6.0), 12.0);
-                    ui.painter().rect_filled(rect, 12, fill);
-                    ui.painter().text(rect.left_top() + egui::vec2(16.0, 14.0), egui::Align2::LEFT_TOP, icon, egui::FontId::proportional(26.0), Color32::WHITE);
-                    ui.painter().text(rect.left_bottom() + egui::vec2(16.0, -14.0), egui::Align2::LEFT_BOTTOM, label, egui::FontId::proportional(16.0), Color32::WHITE);
-                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { self.go(Page::Browse(id.into(), None, label.into())) }
-                }
-            });
+            ui.label(theme::section("Parcourir les catégories"));
+            ui.add_space(8.0);
+            let mut cats: Vec<(String, String, Option<String>)> = vec![("Classements".into(), "FEmusic_charts".into(), None), ("Nouveautés".into(), "FEmusic_new_releases".into(), None),
+                                                                       ("Humeurs et genres".into(), "FEmusic_moods_and_genres".into(), None)];
+            if let Some(Ok(p)) = self.fetch_page("browse:FEmusic_moods_and_genres:", || youtube::page("FEmusic_moods_and_genres", None)) {
+                for sh in &p.shelves { for it in sh.items.iter().filter(|i| i.kind == Kind::Mood) { cats.push((it.title.clone(), it.id.clone(), it.params.clone())) } }
+            }
+            self.category_grid(ui, &cats);
             ui.add_space(8.0);
             self.import_box(ui);
             return;
@@ -774,6 +886,29 @@ impl App {
                     });
                 }
             }
+        }
+    }
+
+    /// Grille de catégories colorées, texte blanc en bas à gauche (« Parcourir les catégories » de Musique).
+    fn category_grid(&mut self, ui: &mut Ui, cats: &[(String, String, Option<String>)]) {
+        const COULEURS: [(u8, u8, u8); 12] = [(198, 52, 74), (190, 182, 54), (162, 120, 226), (220, 178, 56), (98, 140, 232), (112, 120, 40),
+            (224, 100, 136), (231, 58, 72), (236, 98, 100), (66, 160, 110), (58, 152, 196), (150, 90, 200)];
+        let (cols, w) = Self::grid_cols(ui, 180.0);
+        let h = (w * 0.56).round();
+        for (r, row) in cats.chunks(cols).enumerate() {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 20.0;
+                for (k, (label, id, params)) in row.iter().enumerate() {
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+                    let (cr, cg, cb) = COULEURS[(r * cols + k) % COULEURS.len()];
+                    let c = Color32::from_rgb(cr, cg, cb);
+                    ui.painter().rect_filled(rect, 10, if resp.hovered() { theme::lerp_color(c, Color32::BLACK, 0.12) } else { c });
+                    let tr = egui::Rect::from_min_max(egui::pos2(rect.left() + 13.0, rect.bottom() - 30.0), egui::pos2(rect.right() - 10.0, rect.bottom() - 8.0));
+                    theme::paint_text(ui, tr, theme::w(label, 700.0).size(14.0), Color32::WHITE);
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { self.go(Page::Browse(id.clone(), params.clone(), label.clone())) }
+                }
+            });
+            ui.add_space(20.0);
         }
     }
 
@@ -920,6 +1055,28 @@ impl App {
         v
     }
 
+    fn plays_view(&mut self) -> Arc<HashMap<String, usize>> {
+        let key = self.lib_version();
+        if let Some((k, v)) = &self.views.plays && *k == key { return v.clone() }
+        let mut n: HashMap<String, usize> = HashMap::new();
+        for l in &self.core.lib.lock().unwrap().listens { *n.entry(l.id.clone()).or_default() += 1 }
+        let v = Arc::new(n);
+        self.views.plays = Some((key, v.clone()));
+        v
+    }
+
+    fn sidebar_view(&mut self) -> Arc<SidebarLists> {
+        let key = self.lib_version();
+        if let Some((k, v)) = &self.views.sidebar && *k == key { return v.clone() }
+        let v = {
+            let lib = self.core.lib.lock().unwrap();
+            lib.playlists.iter().map(|p| (p.id.clone(), p.name.clone(), p.is_smart(), p.is_favorites(), if p.is_favorites() { None } else { lib.songs_of(p).into_iter().next() })).collect::<Vec<_>>()
+        };
+        let v = Arc::new(v);
+        self.views.sidebar = Some((key, v.clone()));
+        v
+    }
+
     fn home_view(&mut self) -> Arc<HomeLists> {
         let pins = self.core.settings.lock().unwrap().pins.clone();
         let key = (self.lib_version(), pins);
@@ -1001,64 +1158,35 @@ impl App {
         true
     }
 
-    /// Barre d'outils des pages de la bibliothèque : Lire, Aléatoire, filtre à droite.
-    fn library_toolbar(&mut self, ui: &mut Ui, songs: &[Song], extra: bool) {
-        let left = if songs.is_empty() { 0.0 } else { 220.0 };
-        let right = if extra { 300.0 } else { 0.0 };
-        let filter_w = (ui.available_width() - left - right - 10.0).clamp(110.0, 220.0);
-        ui.horizontal(|ui| {
-            if !songs.is_empty() {
-                if theme::primary(ui, ic::PLAY, "Lire").clicked() { self.play(songs.to_vec(), 0, false) }
-                if theme::secondary(ui, ic::SHUFFLE, "Aléatoire").clicked() { self.play(songs.to_vec(), 0, true) }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if extra {
-                    if theme::icon_button(ui, ic::COPY, 16.0, theme::weak(ui)).on_hover_text("Chercher les doublons").clicked() { self.dups = None; self.go(Page::Duplicates) }
-                    if theme::icon_button(ui, ic::FOLDER_OPEN, 16.0, theme::weak(ui)).on_hover_text("Ouvrir le dossier de la musique").clicked() { let d = self.core.lib.lock().unwrap().music_dir.clone(); open_path(&d) }
-                    let labels = [(SortBy::Added, "Date d'ajout"), (SortBy::Title, "Titre"), (SortBy::Artist, "Artiste"), (SortBy::Album, "Album"), (SortBy::Duration, "Durée"), (SortBy::Plays, "Nombre d'écoutes")];
-                    let cur = labels.iter().find(|l| l.0 == self.sort.0).map(|l| l.1).unwrap_or("");
-                    let tri = egui::ComboBox::from_id_salt("tri").selected_text(cur).width(150.0).show_ui(ui, |ui| {
-                        for (by, l) in labels { if ui.selectable_label(self.sort.0 == by, l).clicked() { self.sort = (by, matches!(by, SortBy::Title | SortBy::Artist | SortBy::Album)) } }
-                        ui.separator();
-                        if ui.selectable_label(self.sort.1, "Ordre croissant").clicked() { self.sort.1 = true }
-                        if ui.selectable_label(!self.sort.1, "Ordre décroissant").clicked() { self.sort.1 = false }
-                    });
-                    let l = ui.label(RichText::new("Trier par").color(theme::weak(ui)));
-                    tri.response.labelled_by(l.id);
-                }
-                theme::search_field(ui, &mut self.lib_filter, "Filtrer", filter_w, "filtre-bibliotheque");
-            });
-        });
-        ui.add_space(10.0);
-    }
-
     fn page_songs(&mut self, ui: &mut Ui) {
         let view = self.songs_view();
         let (tracks, songs) = (&view.0, &view.1);
         let (bytes, total) = { let lib = self.core.lib.lock().unwrap(); (lib.total_bytes(), lib.tracks.len()) };
         let dur: i64 = tracks.iter().map(|t| t.duration_sec).sum();
-        theme::page_title(ui, "Morceaux", &if total == 0 { String::new() } else { format!("{} · {} · {}", plural(tracks.len(), "morceau"), format_duration(dur), file_size(bytes)) });
         if total == 0 {
+            theme::page_title(ui, "Morceaux", "");
             theme::empty_state(ui, ic::MUSIC_NOTES, "Ta bibliothèque est vide", "Cherche des titres et télécharge-les, synchronise ton téléphone (Mes appareils), ou dépose des fichiers dans le dossier MéloDyx.");
             ui.vertical_centered(|ui| { if theme::secondary(ui, ic::FOLDER_OPEN, "Ouvrir le dossier").clicked() { let d = self.core.lib.lock().unwrap().music_dir.clone(); open_path(&d) } });
             return;
         }
-        self.library_toolbar(ui, songs, true);
         if songs.is_empty() { theme::empty_state(ui, ic::FUNNEL, "Aucun morceau ne correspond", "Change ou efface le filtre."); return }
-        self.track_table(ui, songs, Table { album: true, sortable: true, ..Default::default() });
+        self.track_table(ui, songs, Table { album: true, sortable: true, compact: true, ..Default::default() });
+        ui.add_space(14.0);
+        ui.vertical_centered(|ui| ui.label(RichText::new(format!("{} · {} · {}", plural(tracks.len(), "morceau"), format_duration(dur), file_size(bytes))).size(11.5).color(theme::weak(ui))));
     }
 
     fn page_albums(&mut self, ui: &mut Ui) {
         let list = self.albums_view();
-        theme::page_title(ui, "Albums", &if list.is_empty() { String::new() } else { plural(list.len(), "album") });
-        self.library_toolbar(ui, &[], false);
+        ui.add_space(12.0);
         if list.is_empty() { theme::empty_state(ui, ic::VINYL_RECORD, "Aucun album", "Les albums apparaissent ici quand tes morceaux ont leurs infos d'album."); return }
-        let (cols, w) = Self::grid_cols(ui, 160.0);
+        let (cols, w) = Self::grid_cols(ui, 190.0);
         for row in list.chunks(cols) {
-            if !Self::skip_row(ui, w + 44.0) { ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 22.0;
-                for (a, sub) in row {
-                    let (open, play) = self.tile(ui, w, Art::Song(a[0].song()), false, &a[0].album, sub, true);
+            if !Self::skip_row(ui, w + 54.0) { ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 20.0;
+                for (a, _) in row {
+                    // Sous la pochette, l'artiste seul (comme dans Musique)
+                    let sub = main_artist(&a[0].artist);
+                    let (open, play) = self.tile(ui, w, Art::Song(a[0].song()), false, &a[0].album, &sub, true);
                     if open { self.go(Page::LocalAlbum(a[0].album.clone())) }
                     if play { self.play(a.iter().map(|t| t.song()).collect(), 0, false) }
                 }
@@ -1067,24 +1195,75 @@ impl App {
         }
     }
 
+    /// Artistes comme dans Musique : liste à gauche (pastille ronde, nom), morceaux de l'artiste choisi à droite.
     fn page_artists(&mut self, ui: &mut Ui) {
         let list = self.artists_view();
-        theme::page_title(ui, "Artistes", &if list.is_empty() { String::new() } else { plural(list.len(), "artiste") });
-        self.library_toolbar(ui, &[], false);
         if list.is_empty() { theme::empty_state(ui, ic::MICROPHONE_STAGE, "Aucun artiste", "Tes artistes apparaissent ici dès que tu as des morceaux."); return }
-        let (cols, w) = Self::grid_cols(ui, 140.0);
-        for row in list.chunks(cols) {
-            if !Self::skip_row(ui, w + 44.0) { ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 22.0;
-                for (a, tracks) in row {
+        if self.artist_sel.as_ref().is_none_or(|s| !list.iter().any(|(a, _)| a == s)) { self.artist_sel = Some(list[0].0.clone()) }
+        let sel = self.artist_sel.clone().unwrap_or_default();
+        let full = ui.available_rect_before_wrap();
+        let list_w = 250.0;
+        let left = egui::Rect::from_min_max(full.min, egui::pos2(full.left() + list_w, full.bottom()));
+        let right = egui::Rect::from_min_max(egui::pos2(left.right() + 1.0, full.top()), full.max);
+        ui.painter().vline(left.right(), full.y_range(), theme::hairline(ui));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
+            egui::ScrollArea::vertical().id_salt("artistes-liste").auto_shrink([false; 2]).show(ui, |ui| {
+                ui.add_space(8.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (a, _) in list.iter() {
                     let name = if a.is_empty() { "Artiste inconnu".to_string() } else { a.clone() };
-                    let (open, play) = self.tile(ui, w, Art::Name(name.clone()), true, &name, &plural(tracks.len(), "morceau"), true);
-                    if open { self.go(Page::LocalArtist(a.clone())) }
-                    if play { self.play(tracks.iter().map(|t| t.song()).collect(), 0, true) }
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(list_w - 12.0, 46.0), egui::Sense::click());
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, *a == sel, &name));
+                    let on = *a == sel;
+                    if on { ui.painter().rect_filled(rect, 8, theme::sidebar_sel(ui)); } else if resp.hovered() { ui.painter().rect_filled(rect, 8, theme::hover_fill(ui)); }
+                    let c = egui::Rect::from_min_size(rect.left_top() + egui::vec2(8.0, 6.0), egui::vec2(34.0, 34.0));
+                    theme::initials(ui, c, &name);
+                    theme::paint_text(ui, egui::Rect::from_min_max(egui::pos2(c.right() + 10.0, rect.top()), rect.right_bottom() - egui::vec2(6.0, 0.0)), RichText::new(&name).size(13.0), theme::ink(ui));
+                    if resp.clicked() { self.artist_sel = Some(a.clone()) }
+                    if resp.double_clicked() { self.go(Page::LocalArtist(a.clone())) }
                 }
-            }); }
-            ui.add_space(16.0);
-        }
+                ui.add_space(90.0);
+            });
+        });
+        ui.scope_builder(egui::UiBuilder::new().max_rect(right.shrink2(egui::vec2(0.0, 0.0))), |ui| {
+            egui::ScrollArea::vertical().id_salt(("artiste", &sel)).auto_shrink([false; 2]).show(ui, |ui| {
+                egui::Frame::new().inner_margin(egui::Margin { left: 30, right: 22, top: 18, bottom: 0 }).show(ui, |ui| {
+                    let mut tracks = list.iter().find(|(a, _)| *a == sel).map(|(_, t)| t.clone()).unwrap_or_default();
+                    tracks.sort_by_key(|t| (norm(&t.album), t.disc_number, t.track_number, norm(&t.title)));
+                    let songs: Vec<Song> = tracks.iter().map(|t| t.song()).collect();
+                    let name = if sel.is_empty() { "Artiste inconnu".to_string() } else { sel.clone() };
+                    ui.horizontal(|ui| {
+                        ui.label(theme::title(&name));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::secondary(ui, ic::SHUFFLE, "Aléatoire").clicked() { self.play(songs.clone(), 0, true) }
+                            if theme::primary(ui, ic::PLAY, "Lire").clicked() { self.play(songs.clone(), 0, false) }
+                        });
+                    });
+                    // Un bloc par album : pochette et titre, puis ses morceaux
+                    let mut albums: Vec<(String, Vec<Song>, i64)> = vec![];
+                    for t in &tracks {
+                        match albums.last_mut() { Some((al, v, y)) if *al == t.album => { v.push(t.song()); *y = (*y).max(t.year) } _ => albums.push((t.album.clone(), vec![t.song()], t.year)) }
+                    }
+                    for (album, list, year) in albums {
+                        ui.add_space(22.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 14.0;
+                            let (r, resp) = ui.allocate_exact_size(egui::vec2(96.0, 96.0), egui::Sense::click());
+                            self.cover_at(ui, r, &list[0], 6.0);
+                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !album.is_empty() { self.go(Page::LocalAlbum(album.clone())) }
+                            ui.vertical(|ui| {
+                                ui.add_space(26.0);
+                                ui.label(theme::semibold(if album.is_empty() { "Sans album" } else { &album }).size(15.0));
+                                if year > 0 { ui.label(RichText::new(year.to_string()).size(12.0).color(theme::weak(ui))); }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        self.track_table(ui, &list, Table { numbers: true, ..Default::default() });
+                    }
+                    ui.add_space(90.0);
+                });
+            });
+        });
     }
 
     fn page_local_group(&mut self, ui: &mut Ui, album: Option<&str>, artist: Option<&str>) {
@@ -1111,7 +1290,8 @@ impl App {
     fn page_playlists(&mut self, ui: &mut Ui) {
         let groups = self.playlists_view();
         let (count, trash) = { let lib = self.core.lib.lock().unwrap(); (lib.playlists.len(), lib.trash.len()) };
-        theme::page_title(ui, "Playlists", &plural(count, "playlist"));
+        let _ = count;
+        ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut self.new_name).hint_text("Nom de la nouvelle playlist").desired_width(240.0).margin(egui::vec2(8.0, 6.0)));
             if theme::primary(ui, ic::PLUS, "Créer").clicked() && !self.new_name.trim().is_empty() {
@@ -1921,152 +2101,226 @@ impl App {
 
     // ───────────── Barre de lecture et panneaux ─────────────
 
-    fn player_bar(&mut self, ui: &mut Ui) {
+    /// Barre d'outils en haut du contenu, comme dans Musique : petit titre à gauche pour les vues de la bibliothèque,
+    /// champ « Rechercher dans … » et bouton de tri à droite ; sur la page Rechercher, le champ est au centre.
+    /// Sur Mac, la fenêtre se déplace en la glissant (il n'y a plus de barre de titre).
+    fn toolbar(&mut self, ui: &mut Ui) {
+        let mac = theme::mac_chrome();
+        let h = if mac { 52.0 } else { 46.0 };
+        let (rect, bg) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::click_and_drag());
+        if mac && bg.drag_started() { ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag) }
+        if mac && bg.double_clicked() {
+            let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+        }
+        let page = self.page.clone();
+        let title = match page { Page::Songs => "Morceaux", Page::Albums => "Albums", Page::Artists => "Artistes", Page::Playlists => "Toutes les playlists", _ => "" };
+        let filterable = matches!(page, Page::Songs | Page::Albums | Page::Artists);
+        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(16.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        bar.spacing_mut().item_spacing.x = 6.0;
+        if !self.history.is_empty() && theme::icon_button(&mut bar, ic::CARET_LEFT, 15.0, theme::ink(ui)).on_hover_text("Retour  (⌘[)").clicked() { self.page = self.history.pop().unwrap() }
+        if !title.is_empty() {
+            let c = if ui.visuals().dark_mode { Color32::from_gray(170) } else { Color32::from_gray(96) };
+            bar.label(theme::w(title, 650.0).size(14.0).color(c));
+            let songs = page == Page::Songs;
+            bar.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if filterable { theme::search_field(ui, &mut self.lib_filter, &format!("Rechercher dans {title}"), 270.0, "filtre-bibliotheque"); }
+                if songs { self.sort_button(ui) }
+            });
+        }
+        if page == Page::Search {
+            let w = (rect.width() - 200.0).clamp(240.0, 540.0);
+            let r = egui::Rect::from_center_size(rect.center(), egui::vec2(w, 30.0));
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            let resp = theme::search_field(&mut c, &mut self.query, "Titres, artistes, albums, ou lien YouTube, Spotify, Deezer…", w - 16.0, "recherche");
+            if self.focus_search { resp.request_focus(); self.focus_search = false }
+            if resp.changed() {
+                self.submitted.clear();
+                if !self.query.contains("://") && !self.query.trim().is_empty() {
+                    let (q, cache, core) = (self.query.clone(), self.cache.clone(), self.core.clone());
+                    std::thread::spawn(move || { let s = youtube::suggestions(&q); cache.lock().unwrap().suggestions = s; core.repaint() });
+                }
+            }
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { self.submit_search() }
+        }
+        if !title.is_empty() || page == Page::Search { ui.painter().hline(rect.x_range(), rect.bottom(), theme::hairline(ui)); }
+    }
+
+    /// Bouton rond de tri et d'actions de la liste des morceaux.
+    fn sort_button(&mut self, ui: &mut Ui) {
+        let (rect, r) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+        let r = r.on_hover_text("Trier et afficher").on_hover_cursor(egui::CursorIcon::PointingHand);
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Trier"));
+        let fill = if ui.visuals().dark_mode { Color32::from_rgb(58, 58, 60) } else { Color32::WHITE };
+        ui.painter().circle_filled(rect.center() + egui::vec2(0.0, 0.5), 15.0, Color32::from_black_alpha(18));
+        ui.painter().circle(rect.center(), 14.5, if r.hovered() { theme::lerp_color(fill, Color32::GRAY, 0.12) } else { fill }, theme::hairline(ui));
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, ic::FUNNEL_SIMPLE, egui::FontId::proportional(15.0), theme::ink(ui));
+        egui::Popup::menu(&r).show(|ui| {
+            ui.label(RichText::new("Trier par").color(theme::weak(ui)).size(11.0));
+            let labels = [(SortBy::Added, "Date d'ajout"), (SortBy::Title, "Titre"), (SortBy::Artist, "Artiste"), (SortBy::Album, "Album"), (SortBy::Duration, "Durée"), (SortBy::Plays, "Nombre d'écoutes")];
+            for (by, l) in labels { if ui.add(egui::Button::selectable(self.sort.0 == by, l)).clicked() { self.sort = (by, matches!(by, SortBy::Title | SortBy::Artist | SortBy::Album)) } }
+            ui.separator();
+            if ui.add(egui::Button::selectable(self.sort.1, "Ordre croissant")).clicked() { self.sort.1 = true }
+            if ui.add(egui::Button::selectable(!self.sort.1, "Ordre décroissant")).clicked() { self.sort.1 = false }
+            ui.separator();
+            let songs: Vec<Song> = self.sorted_tracks().iter().map(|t| t.song()).collect();
+            if !songs.is_empty() {
+                if ui.button(format!("{}  Tout lire", ic::PLAY)).clicked() { self.play(songs.clone(), 0, false); ui.close() }
+                if ui.button(format!("{}  Lecture aléatoire", ic::SHUFFLE)).clicked() { self.play(songs, 0, true); ui.close() }
+            }
+            if ui.button(format!("{}  Chercher les doublons", ic::COPY)).clicked() { self.dups = None; self.go(Page::Duplicates); ui.close() }
+            if ui.button(format!("{}  Ouvrir le dossier de la musique", ic::FOLDER_OPEN)).clicked() { let d = self.core.lib.lock().unwrap().music_dir.clone(); open_path(&d); ui.close() }
+        });
+    }
+
+    /// Mini-lecteur flottant en bas du contenu, comme dans Musique : commandes, pochette, titre, « Artiste — Album »,
+    /// fine barre de progression, puis •••, paroles, file d'attente, sortie audio et volume.
+    fn mini_player(&mut self, ctx: &egui::Context) {
+        let area = self.content_rect;
+        if !area.is_positive() { return }
+        let w = (area.width() - 40.0).clamp(300.0, 720.0);
+        let h = 54.0;
+        let rect = egui::Rect::from_center_size(egui::pos2(area.center().x, area.bottom() - 12.0 - h / 2.0), egui::vec2(w, h));
+        egui::Area::new(egui::Id::unique("mini-lecteur")).fixed_pos(rect.min).order(egui::Order::Middle).show(ctx, |ui| {
+            let dark = ui.visuals().dark_mode;
+            egui::Frame::new().fill(theme::glass_fill(ui)).stroke(egui::Stroke::new(1.0, if dark { Color32::from_white_alpha(20) } else { Color32::from_black_alpha(18) }))
+                .corner_radius(27).inner_margin(egui::Margin { left: 12, right: 10, top: 0, bottom: 0 })
+                .shadow(egui::Shadow { offset: [0, 8], blur: 30, spread: 0, color: Color32::from_black_alpha(if dark { 120 } else { 38 }) })
+                .show(ui, |ui| {
+                    ui.set_width(w - 24.0);
+                    ui.set_height(h - 2.0);
+                    ui.horizontal_centered(|ui| self.mini_player_contents(ui));
+                });
+        });
+    }
+
+    fn mini_player_contents(&mut self, ui: &mut Ui) {
         let cur = self.player.current().cloned();
         let ink = theme::ink(ui);
         let weak = theme::weak(ui);
-        let total = ui.available_width();
         let has = cur.is_some();
         let dim = if has { ink } else { weak.gamma_multiply(0.6) };
-        ui.horizontal(|ui| {
-            ui.set_min_height(60.0);
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let start = ui.cursor().left();
-            let on = |b: bool| if b { accent() } else { weak };
-            if theme::icon_button(ui, ic::SHUFFLE, 16.0, on(self.player.shuffle)).on_hover_text("Aléatoire  (S)").clicked() { self.player.toggle_shuffle() }
-            ui.add_space(2.0);
-            if theme::icon_button_rt(ui, theme::filled(ic::SKIP_BACK, 20.0), 20.0, dim).on_hover_text("Précédent  (⌘←)").clicked() { self.previous() }
-            let playing = self.player.playing;
-            let play = if self.player.loading { ic::SPINNER_GAP } else if playing { ic::PAUSE } else { ic::PLAY };
-            if theme::icon_button_rt(ui, theme::filled(play, 30.0), 30.0, dim).on_hover_text("Lecture / pause  (espace)").clicked() { self.toggle_play() }
-            if theme::icon_button_rt(ui, theme::filled(ic::SKIP_FORWARD, 20.0), 20.0, dim).on_hover_text("Suivant  (⌘→)").clicked() { self.next() }
-            ui.add_space(2.0);
-            let rep = if self.player.repeat == Repeat::One { ic::REPEAT_ONCE } else { ic::REPEAT };
-            if theme::icon_button(ui, rep, 16.0, on(self.player.repeat != Repeat::Off)).on_hover_text("Répéter  (R)").clicked() { self.cycle_repeat() }
-            let used = ui.cursor().left() - start;
-            let right_w = 250.0;
-            let lcd_w = (total - used - right_w - 40.0).clamp(280.0, 620.0);
-            ui.add_space(((total - used - lcd_w - right_w) / 2.0).max(12.0));
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let on = |b: bool| if b { accent() } else { weak };
+        if theme::icon_button(ui, ic::SHUFFLE, 14.0, on(self.player.shuffle)).on_hover_text("Aléatoire  (S)").clicked() { self.player.toggle_shuffle() }
+        if theme::icon_button_rt(ui, theme::filled(ic::REWIND, 19.0), 19.0, dim).on_hover_text("Précédent  (⌘←)").clicked() { self.previous() }
+        let play = if self.player.loading { ic::SPINNER_GAP } else if self.player.playing { ic::PAUSE } else { ic::PLAY };
+        if theme::icon_button_rt(ui, theme::filled(play, 22.0), 22.0, dim).on_hover_text("Lecture / pause  (espace)").clicked() { self.toggle_play() }
+        if theme::icon_button_rt(ui, theme::filled(ic::FAST_FORWARD, 19.0), 19.0, dim).on_hover_text("Suivant  (⌘→)").clicked() { self.next() }
+        let rep = if self.player.repeat == Repeat::One { ic::REPEAT_ONCE } else { ic::REPEAT };
+        if theme::icon_button(ui, rep, 14.0, on(self.player.repeat != Repeat::Off)).on_hover_text("Répéter  (R)").clicked() { self.cycle_repeat() }
+        ui.add_space(10.0);
+        let right_w = 5.0 * 31.0 + 4.0;
+        let mid_w = (ui.available_width() - right_w).max(80.0);
+        let (mid, _) = ui.allocate_exact_size(egui::vec2(mid_w, ui.available_height()), egui::Sense::hover());
+        // Pochette
+        let art = egui::Rect::from_min_size(egui::pos2(mid.left(), mid.center().y - 20.0), egui::vec2(36.0, 36.0));
+        match &cur {
+            Some(c) => self.cover_at(ui, art, &c.song, 4.0),
+            None => { ui.painter().rect_filled(art, 4, weak.gamma_multiply(0.15)); ui.painter().text(art.center(), egui::Align2::CENTER_CENTER, ic::MUSIC_NOTES, egui::FontId::proportional(18.0), weak); }
+        }
+        // Progression : fine ligne sous la pochette et le texte, cliquer ou glisser pour avancer
+        let pos = self.player.position();
+        let dur = self.player.duration.max(1.0);
+        let line = egui::Rect::from_min_max(egui::pos2(art.left(), art.bottom() + 5.0), egui::pos2(mid.right() - 8.0, art.bottom() + 7.5));
+        let pr = ui.interact(line.expand2(egui::vec2(0.0, 5.0)), egui::Id::unique("progression"), egui::Sense::click_and_drag());
+        let drag_at = pr.interact_pointer_pos().map(|p| ((p.x - line.left()) / line.width()).clamp(0.0, 1.0));
+        let shown = if pr.dragged() { drag_at.unwrap_or(0.0) } else { (pos / dur).clamp(0.0, 1.0) as f32 };
+        let hot = has && (pr.hovered() || pr.dragged());
+        let clock = |t: f64| { let t = t.max(0.0) as i64; if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, t % 3600 / 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) } };
+        // Texte
+        let tx = art.right() + 10.0;
+        let text_r = mid.right() - 8.0;
+        let fav = cur.as_ref().is_some_and(|c| self.core.lib.lock().unwrap().is_favorite(&c.song.id));
+        match &cur {
+            Some(c) => {
+                let local = self.core.lib.lock().unwrap().display_of(&c.song.id);
+                let title = local.as_ref().map(|t| t.title.clone()).unwrap_or(c.song.title.clone());
+                let artist = local.as_ref().map(|t| t.artist.clone()).unwrap_or(c.song.artist.clone());
+                let album = local.as_ref().map(|t| t.album.clone()).filter(|a| !a.is_empty()).or(Some(c.song.album.clone()).filter(|a| !a.is_empty()));
+                let sub = if hot { format!("{}  ·  -{}", clock(shown as f64 * dur), clock(dur - shown as f64 * dur)) }
+                    else if self.player.loading { "Chargement…".to_string() }
+                    else { self.player.error.clone().unwrap_or(match album { Some(a) => format!("{artist} — {a}"), None => artist }) };
+                let col = if self.player.error.is_some() && !hot { ui.visuals().warn_fg_color } else { ink };
+                let title = if fav { format!("{title}  {}", ic::HEART) } else { title };
+                theme::paint_text(ui, egui::Rect::from_min_max(egui::pos2(tx, art.top() - 1.0), egui::pos2(text_r, art.center().y + 1.0)), theme::w(title, 600.0).size(13.0), ink);
+                let sr = egui::Rect::from_min_max(egui::pos2(tx, art.center().y), egui::pos2(text_r, art.bottom() + 1.0));
+                theme::paint_text(ui, sr, RichText::new(sub).size(12.5), col);
+                let sresp = ui.interact(sr, egui::Id::unique("vers-artiste"), egui::Sense::click());
+                if sresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !c.song.artist_id.is_empty() { self.go(Page::Artist(c.song.artist_id.clone())) }
+            }
+            None => {
+                theme::paint_text(ui, egui::Rect::from_min_max(egui::pos2(tx, art.top()), egui::pos2(text_r, art.bottom())), theme::semibold("MéloDyx").size(13.0), weak);
+            }
+        }
+        let p = ui.painter();
+        let lh = if hot { 4.0 } else { 2.5 };
+        let track = egui::Rect::from_center_size(line.center(), egui::vec2(line.width(), lh));
+        p.rect_filled(track, 2, weak.gamma_multiply(0.25));
+        let done = egui::Rect::from_min_max(track.min, egui::pos2(track.left() + track.width() * shown, track.max.y));
+        p.rect_filled(done, 2, if hot { accent() } else if has { weak.gamma_multiply(1.1) } else { Color32::TRANSPARENT });
+        if hot { p.circle_filled(egui::pos2(done.right(), track.center().y), 5.0, ink); }
+        if has && let Some(f) = drag_at && pr.hovered() && !pr.dragged() { pr.clone().on_hover_text_at_pointer(clock(f as f64 * dur)); }
+        if has && (pr.drag_stopped() || pr.clicked()) && let Some(f) = drag_at { self.player.seek(f as f64 * dur) }
+        if has { pr.on_hover_cursor(egui::CursorIcon::PointingHand); }
 
-            // « Écran » central : pochette, titre, artiste, progression
-            let lcd = if ui.visuals().dark_mode { Color32::from_rgb(44, 44, 47) } else { Color32::from_rgb(242, 242, 245) };
-            egui::Frame::new().fill(lcd).stroke(theme::hairline(ui)).corner_radius(9).inner_margin(egui::Margin::same(5)).show(ui, |ui| {
-                ui.set_width(lcd_w - 10.0);
-                ui.set_height(46.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let tint = |b: bool| if b { theme::tint() } else { ink };
+            // Volume : un clic ouvre le curseur
+            let vi = if self.player.muted || self.player.volume <= 0.0 { ic::SPEAKER_SIMPLE_X } else if self.player.volume < 0.5 { ic::SPEAKER_SIMPLE_LOW } else { ic::SPEAKER_SIMPLE_HIGH };
+            let r = theme::icon_button_rt(ui, theme::filled(vi, 17.0), 17.0, ink).on_hover_text(format!("Volume {} %  (⌘↑ ⌘↓, M pour couper)", (self.player.volume * 100.0).round()));
+            egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    match &cur {
-                        Some(c) => self.cover(ui, &c.song, 46.0),
-                        None => {
-                            let (r, _) = ui.allocate_exact_size(egui::vec2(46.0, 46.0), egui::Sense::hover());
-                            ui.painter().rect_filled(r, 6, weak.gamma_multiply(0.15));
-                            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, ic::MUSIC_NOTES, egui::FontId::proportional(22.0), weak);
-                        }
-                    }
-                    let fav = cur.as_ref().is_some_and(|c| self.core.lib.lock().unwrap().is_favorite(&c.song.id));
-                    let inner = ui.available_width() - 34.0;
-                    ui.allocate_ui(egui::vec2(inner, 46.0), |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            match &cur {
-                                Some(c) => {
-                                    let local = self.core.lib.lock().unwrap().display_of(&c.song.id);
-                                    ui.add(egui::Label::new(theme::semibold(local.as_ref().map(|t| t.title.clone()).unwrap_or(c.song.title.clone())).size(12.5)).truncate());
-                                    let artist = local.as_ref().map(|t| t.artist.clone()).unwrap_or(c.song.artist.clone());
-                                    let album = local.as_ref().map(|t| t.album.clone()).filter(|a| !a.is_empty());
-                                    let sub = if self.player.loading { "Chargement…".to_string() } else { self.player.error.clone().unwrap_or(match album { Some(a) => format!("{artist} — {a}"), None => artist }) };
-                                    let col = if self.player.error.is_some() { ui.visuals().warn_fg_color } else { weak };
-                                    if ui.add(egui::Label::new(RichText::new(sub).size(11.5).color(col)).truncate().sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !c.song.artist_id.is_empty() {
-                                        self.go(Page::Artist(c.song.artist_id.clone()))
-                                    }
-                                }
-                                None => { ui.add_space(5.0); ui.label(theme::semibold("MéloDyx").size(12.5).color(weak)); ui.label(RichText::new("Choisis un titre à écouter").size(11.5).color(weak)); }
-                            }
-                            // Progression : barre fine qui s'épaissit au survol (cliquer ou glisser pour avancer)
-                            let pos = self.player.position();
-                            let dur = self.player.duration.max(1.0);
-                            let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), egui::Sense::click_and_drag());
-                            let font = egui::FontId::monospace(9.5);
-                            let clock = |t: f64| { let t = t.max(0.0) as i64; if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, t % 3600 / 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) } };
-                            let track = egui::Rect::from_min_max(egui::pos2(rect.left() + 38.0, rect.center().y - 1.5), egui::pos2(rect.right() - 40.0, rect.center().y + 1.5));
-                            let drag_at = r.interact_pointer_pos().map(|p| ((p.x - track.left()) / track.width()).clamp(0.0, 1.0));
-                            let shown = if r.dragged() { drag_at.unwrap_or(0.0) } else { (pos / dur).clamp(0.0, 1.0) as f32 };
-                            let shown_t = if r.dragged() { shown as f64 * dur } else { pos };
-                            let (l, rt) = if has && self.player.duration > 1.0 { (clock(shown_t), format!("-{}", clock(dur - shown_t))) } else { (String::new(), String::new()) };
-                            let left = ui.painter().layout_no_wrap(l, font.clone(), weak);
-                            let right = ui.painter().layout_no_wrap(rt, font, weak);
-                            let hot = has && (r.hovered() || r.dragged());
-                            let track = if hot { track.expand2(egui::vec2(0.0, 1.0)) } else { track };
-                            let p = ui.painter();
-                            p.galley(egui::pos2(track.left() - 6.0 - left.size().x, rect.center().y - left.size().y / 2.0), left, weak);
-                            p.galley(egui::pos2(track.right() + 6.0, rect.center().y - right.size().y / 2.0), right, weak);
-                            p.rect_filled(track, 3, weak.gamma_multiply(0.28));
-                            let done = egui::Rect::from_min_max(track.min, egui::pos2(track.left() + track.width() * shown, track.max.y));
-                            p.rect_filled(done, 3, if hot { accent() } else if has { weak } else { weak.gamma_multiply(0.3) });
-                            if hot { p.circle_filled(egui::pos2(done.right(), track.center().y), 5.0, ink); }
-                            if has && let Some(f) = drag_at && r.hovered() && !r.dragged() {
-                                r.clone().on_hover_text_at_pointer(clock(f as f64 * dur));
-                            }
-                            if has && (r.drag_stopped() || r.clicked()) && let Some(f) = drag_at { self.player.seek(f as f64 * dur) }
-                            if has { r.on_hover_cursor(egui::CursorIcon::PointingHand); }
-                        });
-                    });
-                    if let Some(c) = &cur {
-                        let (icon, col) = if fav { (theme::filled(ic::HEART, 16.0), accent()) } else { (RichText::new(ic::HEART), weak) };
-                        if theme::icon_button_rt(ui, icon, 16.0, col).on_hover_text(if fav { "Retirer des favoris" } else { "Ajouter aux favoris" }).clicked() { self.core.lib.lock().unwrap().toggle_favorite(&c.song); }
-                    }
+                    let mi = if self.player.muted { ic::SPEAKER_SIMPLE_X } else { ic::SPEAKER_SIMPLE_LOW };
+                    if theme::icon_button(ui, mi, 14.0, theme::weak(ui)).on_hover_text(if self.player.muted { "Rétablir le son" } else { "Couper le son" }).clicked() { self.toggle_mute() }
+                    let mut v = if self.player.muted { 0.0 } else { self.player.volume };
+                    if theme::thin_slider(ui, &mut v, 150.0).changed() { self.set_volume(v) }
+                    ui.label(RichText::new(ic::SPEAKER_SIMPLE_HIGH).size(14.0).color(theme::weak(ui)));
                 });
             });
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.add_space(4.0);
-                let on = |b: bool| if b { accent() } else { weak };
-                if theme::icon_button(ui, ic::QUEUE, 17.0, on(self.side == Side::Queue)).on_hover_text("À suivre  (Q)").clicked() { self.side = if self.side == Side::Queue { Side::None } else { Side::Queue } }
-                if theme::icon_button(ui, ic::QUOTES, 17.0, on(self.side == Side::Lyrics)).on_hover_text("Paroles  (L)").clicked() { self.side = if self.side == Side::Lyrics { Side::None } else { Side::Lyrics } }
-                // Minuterie de sommeil
-                let asleep = self.player.sleep_at.is_some() || self.player.sleep_end_of_track;
+            // Sortie audio
+            let r = theme::icon_button(ui, ic::BROADCAST, 18.0, tint(!self.player.output.is_empty())).on_hover_text("Sortie audio");
+            if r.clicked() { self.refresh_outputs() }
+            let mut pick = None;
+            egui::Popup::menu(&r).show(|ui| {
+                ui.label(RichText::new("Sortie audio").color(weak).size(11.0));
+                let cur = self.player.output.clone();
+                if ui.add(egui::Button::selectable(cur.is_empty(), "Sortie du système")).clicked() { pick = Some(String::new()); ui.close() }
+                for o in &self.outputs { if ui.add(egui::Button::selectable(&cur == o, o)).clicked() { pick = Some(o.clone()); ui.close() } }
+            });
+            if let Some(o) = pick && o != self.player.output { self.set_output(&o) }
+            if theme::icon_button(ui, ic::LIST_BULLETS, 18.0, tint(self.side == Side::Queue)).on_hover_text("À suivre  (Q)").clicked() { self.side = if self.side == Side::Queue { Side::None } else { Side::Queue } }
+            let lyr = self.side == Side::Lyrics;
+            if theme::icon_button_rt(ui, if lyr { theme::filled(ic::CHAT_CENTERED_TEXT, 18.0) } else { RichText::new(ic::CHAT_CENTERED_TEXT) }, 18.0, tint(lyr)).on_hover_text("Paroles  (L)").clicked() { self.side = if lyr { Side::None } else { Side::Lyrics } }
+            // ••• : favori, artiste, minuterie de sommeil
+            let asleep = self.player.sleep_at.is_some() || self.player.sleep_end_of_track;
+            let r = theme::dots_button(ui, if asleep { accent() } else { ink }).on_hover_text("Plus");
+            egui::Popup::menu(&r).show(|ui| {
+                if let Some(c) = &cur {
+                    if ui.button(format!("{}  {}", ic::HEART, if fav { "Retirer des favoris" } else { "Ajouter aux favoris" })).clicked() { self.core.lib.lock().unwrap().toggle_favorite(&c.song); ui.close() }
+                    if !c.song.artist_id.is_empty() && ui.button(format!("{}  Voir l'artiste", ic::MICROPHONE_STAGE)).clicked() { self.go(Page::Artist(c.song.artist_id.clone())); ui.close() }
+                    let album = self.core.lib.lock().unwrap().display_of(&c.song.id).map(|t| t.album).filter(|a| !a.is_empty());
+                    if let Some(a) = album && ui.button(format!("{}  Voir l'album", ic::VINYL_RECORD)).clicked() { self.go(Page::LocalAlbum(a)); ui.close() }
+                    ui.separator();
+                }
                 let tip = match self.player.sleep_at { Some(t) => format!("Arrêt dans {} min", t.saturating_duration_since(std::time::Instant::now()).as_secs().div_ceil(60)), None if self.player.sleep_end_of_track => "Arrêt à la fin du morceau".into(), None => "Minuterie de sommeil".into() };
-                let r = theme::icon_button(ui, ic::MOON, 16.0, on(asleep)).on_hover_text(tip);
-                egui::Popup::menu(&r).show(|ui| {
-                    ui.label(RichText::new("Arrêter la lecture").color(weak).size(11.0));
+                ui.menu_button(format!("{}  {tip}", ic::MOON), |ui| {
                     for m in [5u64, 15, 30, 45, 60, 90] { if ui.button(format!("Dans {m} minutes")).clicked() { self.player.sleep_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(m * 60)); self.player.sleep_end_of_track = false; ui.close() } }
                     if ui.button("À la fin du morceau").clicked() { self.player.sleep_end_of_track = true; self.player.sleep_at = None; ui.close() }
                     if asleep { ui.separator(); if ui.button("Annuler la minuterie").clicked() { self.player.sleep_at = None; self.player.sleep_end_of_track = false; ui.close() } }
                 });
-                // Sortie audio
-                let r = theme::icon_button(ui, ic::SPEAKER_HIFI, 16.0, on(!self.player.output.is_empty())).on_hover_text("Sortie audio");
-                if r.clicked() { self.refresh_outputs() }
-                let mut pick = None;
-                egui::Popup::menu(&r).show(|ui| {
-                    ui.label(RichText::new("Sortie audio").color(weak).size(11.0));
-                    let cur = self.player.output.clone();
-                    if ui.add(egui::Button::selectable(cur.is_empty(), "Sortie du système")).clicked() { pick = Some(String::new()); ui.close() }
-                    for o in &self.outputs { if ui.add(egui::Button::selectable(&cur == o, o)).clicked() { pick = Some(o.clone()); ui.close() } }
-                });
-                if let Some(o) = pick && o != self.player.output { self.set_output(&o) }
-                ui.add_space(6.0);
-                // Volume : molette, clic sur le haut-parleur pour couper
-                let mut v = if self.player.muted { 0.0 } else { self.player.volume };
-                let r = theme::thin_slider(ui, &mut v, 96.0).on_hover_text(format!("Volume {} %  (⌘↑ ⌘↓)", (v * 100.0).round()));
-                if r.changed() { self.set_volume(v) }
-                let vi = if self.player.muted || self.player.volume <= 0.0 { ic::SPEAKER_X } else if self.player.volume < 0.34 { ic::SPEAKER_NONE } else if self.player.volume < 0.67 { ic::SPEAKER_LOW } else { ic::SPEAKER_HIGH };
-                if theme::icon_button(ui, vi, 16.0, weak).on_hover_text(if self.player.muted { "Rétablir le son  (M)" } else { "Couper le son  (M)" }).clicked() { self.toggle_mute() }
             });
         });
     }
 
     fn side_panel(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            let mut tab = if self.side == Side::Lyrics { 1 } else { 0 };
-            if theme::segmented(ui, &mut tab, &["À suivre", "Paroles"]) { self.side = if tab == 1 { Side::Lyrics } else { Side::Queue } }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if theme::icon_button(ui, ic::X, 13.0, theme::weak(ui)).on_hover_text("Fermer  (Échap)").clicked() { self.side = Side::None } });
-        });
-        ui.add_space(10.0);
+        if self.side == Side::Queue { ui.add_space(4.0); }
         match self.side {
             Side::Queue => {
                 if let Some(c) = self.player.current().cloned() {
-                    ui.label(theme::w("EN COURS", 650.0).size(10.5).color(theme::weak(ui)));
+                    ui.label(theme::section("En cours"));
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), egui::Sense::hover());
                     let cov = egui::Rect::from_min_size(rect.left_top() + egui::vec2(4.0, 6.0), egui::vec2(40.0, 40.0));
                     self.cover_at(ui, cov, &c.song, 5.0);
@@ -2079,7 +2333,7 @@ impl App {
                 }
                 let next: Vec<_> = self.player.up_next().to_vec();
                 ui.horizontal(|ui| {
-                    ui.label(theme::w("À SUIVRE", 650.0).size(10.5).color(theme::weak(ui)));
+                    ui.label(theme::section("À suivre"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !next.is_empty() && ui.add(egui::Button::new(RichText::new("Effacer").color(accent())).frame(false)).clicked() { self.player.clear_up_next() }
                     });
@@ -2143,13 +2397,14 @@ impl App {
                         let now = (self.player.position() * 1000.0) as i64;
                         let cur = l.index_at(now);
                         egui::ScrollArea::vertical().id_salt("paroles").auto_shrink([false; 2]).show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 10.0;
-                            if l.synced.is_empty() { ui.label(RichText::new(&l.plain).size(15.0)); }
+                            // Comme Musique : grandes lignes en gras, la ligne en cours bien noire, les autres estompées
+                            ui.spacing_mut().item_spacing.y = 16.0;
+                            ui.add_space(10.0);
+                            if l.synced.is_empty() { ui.label(theme::w(&l.plain, 700.0).size(22.0)); }
                             for (i, (t, line)) in l.synced.iter().enumerate() {
                                 let is = Some(i) == cur;
-                                let past = cur.is_some_and(|c| i < c);
-                                let col = if is { theme::ink(ui) } else if past { theme::weak(ui).gamma_multiply(0.6) } else { theme::weak(ui) };
-                                let r = ui.add(egui::Label::new(theme::w(if line.is_empty() { "♪" } else { line }, if is { 750.0 } else { 650.0 }).size(if is { 21.0 } else { 18.0 }).color(col)).sense(egui::Sense::click()))
+                                let col = if is { theme::ink(ui) } else { theme::ink(ui).gamma_multiply(0.28) };
+                                let r = ui.add(egui::Label::new(theme::w(if line.is_empty() { "♪" } else { line }, 760.0).size(24.0).color(col)).sense(egui::Sense::click()))
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                                 if is { r.scroll_to_me(Some(egui::Align::Center)) }
                                 if r.clicked() { self.player.seek(*t as f64 / 1000.0) }
@@ -2222,76 +2477,85 @@ impl App {
         { let mut s = self.core.settings.lock().unwrap(); if (s.zoom - zoom).abs() > 0.01 { s.zoom = zoom; self.settings_dirty = true } }
         if self.settings_dirty && !ctx.input(|i| i.pointer.any_down()) { self.settings_dirty = false; self.core.save_settings() }
         let panel_fill = ui.visuals().panel_fill;
-        egui::Panel::bottom("lecteur").resizable(false)
-            .frame(egui::Frame::new().fill(theme::bar_fill(ui)).stroke(theme::hairline(ui)).inner_margin(egui::Margin::symmetric(14, 6)))
-            .show(ui, |ui| self.player_bar(ui));
-        egui::Panel::left("menu").resizable(true).default_size(224.0).size_range(190.0..=300.0)
-            .frame(egui::Frame::new().fill(theme::sidebar_fill(ui)).stroke(theme::hairline(ui)).inner_margin(egui::Margin { left: 10, right: 10, top: 12, bottom: 8 }))
+        let mac = theme::mac_chrome();
+        let top_pad: i8 = if mac { 44 } else { 12 };
+        egui::Panel::left("menu").resizable(true).default_size(220.0).size_range(190.0..=300.0)
+            .frame(egui::Frame::new().fill(theme::sidebar_fill(ui)).inner_margin(egui::Margin { left: 10, right: 10, top: top_pad, bottom: 8 }))
             .show(ui, |ui| {
-                // Recherche en haut de la barre latérale, comme dans Musique
-                let r = theme::search_field(ui, &mut self.query, "Rechercher", ui.available_width() - 16.0, "recherche-menu");
-                if self.focus_search { r.request_focus(); self.focus_search = false }
-                if r.gained_focus() && self.page != Page::Search { self.go(Page::Search) }
-                if r.changed() {
-                    if self.page != Page::Search { self.go(Page::Search) }
-                    self.submitted.clear();
-                    if !self.query.contains("://") && !self.query.trim().is_empty() {
-                        let (q, cache, core) = (self.query.clone(), self.cache.clone(), self.core.clone());
-                        std::thread::spawn(move || { let s = youtube::suggestions(&q); cache.lock().unwrap().suggestions = s; core.repaint() });
-                    }
+                // Haut de la barre latérale : là où sont les boutons de la fenêtre, on la déplace en glissant
+                if mac {
+                    let r = egui::Rect::from_min_max(ui.max_rect().min - egui::vec2(10.0, 44.0), egui::pos2(ui.max_rect().right() + 10.0, ui.max_rect().top() - 4.0));
+                    if ui.interact(r, egui::Id::unique("deplacer-menu"), egui::Sense::click_and_drag()).drag_started() { ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag) }
                 }
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { self.go(Page::Search); self.submit_search() }
-                ui.add_space(6.0);
                 ui.spacing_mut().item_spacing.y = 1.0;
                 let n_dl = self.core.downloads.snapshot().len();
-                let lists: Vec<(String, String, bool, bool)> = self.core.lib.lock().unwrap().playlists.iter().map(|p| (p.id.clone(), p.name.clone(), p.is_smart(), p.is_favorites())).collect();
-                egui::ScrollArea::vertical().id_salt("menu").auto_shrink([false; 2]).show(ui, |ui| {
+                let lists = self.sidebar_view();
+                let bottom_h = 74.0;
+                egui::ScrollArea::vertical().id_salt("menu").auto_shrink([false; 2]).max_height(ui.available_height() - bottom_h).show(ui, |ui| {
                     let nav = |ui: &mut Ui, app: &mut App, p: Page, icon: &str, label: &str, badge: Option<String>| {
-                        if theme::sidebar_item(ui, icon, label, badge, app.page == p).clicked() { app.history.clear(); app.page = p }
+                        if theme::sidebar_item(ui, icon, label, badge, app.page == p).clicked() {
+                            app.history.clear();
+                            if p == Page::Search { app.focus_search = true; app.submitted.clear() }
+                            app.page = p;
+                        }
                     };
+                    nav(ui, self, Page::Search, ic::MAGNIFYING_GLASS, "Rechercher", None);
                     nav(ui, self, Page::Home, ic::HOUSE, "Accueil", None);
-                    nav(ui, self, Page::Search, ic::SQUARES_FOUR, "Explorer", None);
                     nav(ui, self, Page::Recap, ic::CHART_BAR, "Récap", None);
                     theme::sidebar_header(ui, "Bibliothèque");
-                    nav(ui, self, Page::Songs, ic::MUSIC_NOTE, "Morceaux", None);
-                    nav(ui, self, Page::Albums, ic::VINYL_RECORD, "Albums", None);
                     nav(ui, self, Page::Artists, ic::MICROPHONE_STAGE, "Artistes", None);
-                    nav(ui, self, Page::Playlists, ic::PLAYLIST, "Toutes les playlists", None);
+                    nav(ui, self, Page::Albums, ic::VINYL_RECORD, "Albums", None);
+                    nav(ui, self, Page::Songs, ic::MUSIC_NOTE, "Morceaux", None);
                     nav(ui, self, Page::Downloads, ic::DOWNLOAD_SIMPLE, "Téléchargements", (n_dl > 0).then(|| n_dl.to_string()));
-                    theme::sidebar_header(ui, "MéloDyx");
-                    nav(ui, self, Page::Devices, ic::DEVICES, "Mes appareils", None);
-                    nav(ui, self, Page::Settings, ic::GEAR_SIX, "Réglages", None);
-                    if !lists.is_empty() {
-                        theme::sidebar_header(ui, "Playlists");
-                        for (id, name, smart, fav) in lists {
-                            let icon = if fav { ic::HEART } else if smart { ic::SPARKLE } else { ic::MUSIC_NOTES_SIMPLE };
-                            if theme::sidebar_item(ui, icon, &name, None, self.page == Page::Playlist(id.clone())).clicked() { self.go(Page::Playlist(id)) }
+                    theme::sidebar_header(ui, "Playlists");
+                    nav(ui, self, Page::Playlists, ic::DOTS_NINE, "Toutes les playlists", None);
+                    for (id, name, smart, fav, first) in lists.iter() {
+                        let (resp, icon) = theme::sidebar_row(ui, name, None, self.page == Page::Playlist(id.clone()));
+                        match first {
+                            // Petite pochette, comme les playlists de la barre latérale de Musique
+                            Some(song) if !*fav => self.cover_at(ui, icon.shrink(1.0), song, 4.0),
+                            _ => { ui.painter().text(icon.center(), egui::Align2::CENTER_CENTER, if *fav { ic::HEART } else if *smart { ic::SPARKLE } else { ic::MUSIC_NOTES_SIMPLE }, egui::FontId::proportional(18.0), theme::tint()); }
                         }
+                        if resp.clicked() { self.go(Page::Playlist(id.clone())) }
                     }
+                    ui.add_space(8.0);
                 });
+                // En bas, comme le compte dans Musique : appareils et réglages
+                ui.add_space(4.0);
+                ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), theme::hairline(ui));
+                ui.add_space(5.0);
+                let nav_b = |ui: &mut Ui, app: &mut App, p: Page, icon: &str, label: &str| { if theme::sidebar_item(ui, icon, label, None, app.page == p).clicked() { app.history.clear(); app.page = p } };
+                nav_b(ui, self, Page::Devices, ic::DEVICES, "Mes appareils");
+                nav_b(ui, self, Page::Settings, ic::GEAR_SIX, "Réglages");
             });
+        // Filet entre la barre latérale et le contenu
         if self.side != Side::None {
-            egui::Panel::right("cote").resizable(true).default_size(330.0).size_range(260.0..=480.0)
-                .frame(egui::Frame::new().fill(theme::sidebar_fill(ui)).stroke(theme::hairline(ui)).inner_margin(egui::Margin { left: 16, right: 14, top: 14, bottom: 8 }))
+            egui::Panel::right("cote").resizable(true).default_size(300.0).size_range(250.0..=460.0)
+                .frame(egui::Frame::new().fill(theme::sidebar_fill(ui)).inner_margin(egui::Margin { left: 22, right: 16, top: top_pad, bottom: 8 }))
                 .show(ui, |ui| self.side_panel(ui));
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(panel_fill).inner_margin(egui::Margin { left: 30, right: 22, top: 14, bottom: 0 })).show(ui, |ui| {
-            self.bandeau_maj(ui);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                let can_back = !self.history.is_empty();
-                let col = if can_back { theme::ink(ui) } else { theme::weak(ui).gamma_multiply(0.5) };
-                if theme::icon_button(ui, ic::CARET_LEFT, 15.0, col).on_hover_text("Retour  (⌘[)").clicked() && can_back { self.page = self.history.pop().unwrap() }
-            });
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(panel_fill)).show(ui, |ui| {
+            let full = ui.max_rect();
+            ui.painter().vline(full.left(), full.y_range(), theme::divider(ui));
+            if self.side != Side::None { ui.painter().vline(full.right(), full.y_range(), theme::divider(ui)); }
+            self.content_rect = full;
+            self.toolbar(ui);
             let page = self.page.clone();
+            if page == Page::Artists {
+                self.page_artists(ui);
+                return;
+            }
+            let side_margin: i8 = if page == Page::Songs { 14 } else { 34 };
             egui::ScrollArea::vertical().id_salt(format!("{page:?}")).auto_shrink([false; 2]).show(ui, |ui| {
-                ui.set_max_width(ui.available_width() - 8.0);
+                egui::Frame::new().inner_margin(egui::Margin { left: side_margin, right: side_margin.min(26), top: 0, bottom: 0 }).show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
+                self.bandeau_maj(ui);
                 match page {
                     Page::Home => self.page_home(ui),
                     Page::Search => self.page_search(ui),
                     Page::Songs => self.page_songs(ui),
                     Page::Albums => self.page_albums(ui),
-                    Page::Artists => self.page_artists(ui),
+                    Page::Artists => {}
                     Page::Playlists => self.page_playlists(ui),
                     Page::Playlist(id) => self.page_playlist(ui, &id),
                     Page::Album(id) => self.page_online_album(ui, &id),
@@ -2307,9 +2571,12 @@ impl App {
                     Page::Trash => self.page_trash(ui),
                     Page::Duplicates => self.page_duplicates(ui),
                 }
-                ui.add_space(24.0);
+                // Place pour le mini-lecteur qui flotte au-dessus du contenu
+                ui.add_space(96.0);
+                });
             });
         });
+        self.mini_player(&ctx);
         // Renommer une playlist
         if let Some((id, mut name)) = self.rename.take() {
             let (mut done, mut cancel) = (false, false);
@@ -2363,7 +2630,7 @@ impl App {
             let age = at.elapsed().as_secs_f32();
             if age < 4.0 {
                 let alpha = (age * 6.0).min(1.0).min((4.0 - age) * 3.0).clamp(0.0, 1.0);
-                egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -86.0]).interactable(false).show(&ctx, |ui| {
+                egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -84.0]).interactable(false).show(&ctx, |ui| {
                     ui.set_opacity(alpha);
                     let fill = if ui.visuals().dark_mode { Color32::from_rgb(58, 58, 62) } else { Color32::from_rgb(40, 40, 44) };
                     egui::Frame::new().fill(fill).corner_radius(18).inner_margin(egui::Margin::symmetric(16, 9))

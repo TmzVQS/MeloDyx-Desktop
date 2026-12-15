@@ -9,5 +9,10 @@ fn main() -> eframe::Result {
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).unwrap_or_default()),
         ..Default::default()
     };
+    // Sur Mac, comme Musique : pas de barre de titre, les boutons de la fenêtre se posent sur la barre latérale
+    let mut options = options;
+    if melodyx::theme::mac_chrome() {
+        options.viewport = options.viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
+    }
     eframe::run_native("MéloDyx", options, Box::new(move |cc| Ok(Box::new(melodyx::ui::App::new(cc, core)))))
 }

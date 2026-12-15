@@ -21,6 +21,28 @@ pub const ACCENTS: [(&str, &str, Color32); 8] = [
 ];
 
 static ACCENT_RGB: AtomicU32 = AtomicU32::new(0xFA2D48);
+static TINT_RGB: AtomicU32 = AtomicU32::new(0x3478F6);
+
+/// Couleur des icônes de la barre latérale et des « ••• » : comme dans Musique sur Mac, celle choisie dans
+/// Réglages Système (bleu par défaut) ; ailleurs, la couleur d'accent de l'appli.
+pub fn tint() -> Color32 {
+    if !cfg!(target_os = "macos") { return accent() }
+    let v = TINT_RGB.load(Ordering::Relaxed);
+    Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
+
+/// Lit la couleur d'accent de macOS (defaults read -g AppleAccentColor ; absente = bleu).
+fn read_system_tint() {
+    if !cfg!(target_os = "macos") { return }
+    let v = std::process::Command::new("defaults").args(["read", "-g", "AppleAccentColor"]).output().ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok()).and_then(|s| s.trim().parse::<i32>().ok());
+    let c: u32 = match v { Some(-1) => 0x8C8C8C, Some(0) => 0xFF5257, Some(1) => 0xF7821B, Some(2) => 0xFFC600, Some(3) => 0x62BA46,
+                           Some(5) => 0xA550A7, Some(6) => 0xF74F9E, _ => 0x3478F6 };
+    TINT_RGB.store(c, Ordering::Relaxed);
+}
+
+/// Fenêtre sans barre de titre sur Mac (boutons rouge, orange, vert posés sur la barre latérale, comme Musique).
+pub fn mac_chrome() -> bool { cfg!(target_os = "macos") && std::env::var("MELO_TITRE_CLASSIQUE").is_err() }
 
 /// Couleur d'accent choisie dans les réglages.
 pub fn accent() -> Color32 {
@@ -47,8 +69,8 @@ pub fn set_mode(ctx: &egui::Context, mode: &str) {
 /// Graisse (polices variables) : 400 normal, 590 semi-gras, 700 gras.
 pub fn w(t: impl Into<String>, weight: f32) -> RichText { RichText::new(t).variation(*b"wght", weight) }
 pub fn semibold(t: impl Into<String>) -> RichText { w(t, 590.0).strong() }
-pub fn title(t: impl Into<String>) -> RichText { w(t, 700.0).size(26.0).strong() }
-pub fn section(t: impl Into<String>) -> RichText { w(t, 700.0).size(18.0).strong() }
+pub fn title(t: impl Into<String>) -> RichText { w(t, 700.0).size(30.0).strong() }
+pub fn section(t: impl Into<String>) -> RichText { w(t, 700.0).size(17.0).strong() }
 /// Icône pleine (lecture, pause…), pour les commandes principales.
 pub fn filled(icon: &str, size: f32) -> RichText { RichText::new(icon).family(FontFamily::Name("phosphor-fill".into())).size(size) }
 
@@ -120,6 +142,7 @@ fn fallback_fonts() -> Vec<(String, Blob)> {
 }
 
 pub fn install(ctx: &egui::Context) {
+    read_system_tint();
     let mut fonts = egui::FontDefinitions::default();
     if let Some((data, index)) = system_font() {
         fonts.font_data.insert("systeme".into(), Arc::new(egui::FontData::from_blob(data, index)));
@@ -183,10 +206,10 @@ pub fn install(ctx: &egui::Context) {
         v.panel_fill = Color32::WHITE;
         v.window_fill = Color32::from_rgb(252, 252, 253);
         v.window_stroke = Stroke::new(1.0, Color32::from_black_alpha(22));
-        v.faint_bg_color = Color32::from_rgb(246, 246, 248);
-        v.extreme_bg_color = Color32::from_rgb(240, 240, 243);
+        v.faint_bg_color = Color32::from_rgb(243, 243, 243);
+        v.extreme_bg_color = Color32::from_rgb(237, 237, 239);
         v.override_text_color = None;
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(228, 228, 232));
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(226, 226, 228));
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(60, 60, 67));
         v.widgets.inactive.weak_bg_fill = Color32::from_rgb(236, 236, 240);
         v.widgets.inactive.bg_fill = Color32::from_rgb(222, 222, 228);
@@ -203,12 +226,12 @@ pub fn install(ctx: &egui::Context) {
     ctx.style_mut_of(Theme::Dark, |s| {
         let v = &mut s.visuals;
         let ink = Color32::from_rgb(245, 245, 247);
-        v.panel_fill = Color32::from_rgb(29, 29, 31);
+        v.panel_fill = Color32::from_rgb(30, 30, 30);
         v.window_fill = Color32::from_rgb(40, 40, 43);
         v.window_stroke = Stroke::new(1.0, Color32::from_white_alpha(22));
-        v.faint_bg_color = Color32::from_rgb(35, 35, 38);
-        v.extreme_bg_color = Color32::from_rgb(44, 44, 47);
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(52, 52, 56));
+        v.faint_bg_color = Color32::from_rgb(37, 37, 38);
+        v.extreme_bg_color = Color32::from_rgb(50, 50, 52);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(56, 56, 58));
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(205, 205, 210));
         v.widgets.inactive.weak_bg_fill = Color32::from_rgb(54, 54, 58);
         v.widgets.inactive.bg_fill = Color32::from_rgb(70, 70, 74);
@@ -226,13 +249,21 @@ pub fn install(ctx: &egui::Context) {
 
 fn dark(ui: &Ui) -> bool { ui.visuals().dark_mode }
 
-/// Fond de la barre latérale (gris très clair, ou gris foncé en mode sombre).
+/// Fond de la barre latérale et du panneau des paroles (couleurs relevées sur Musique de macOS).
 pub fn sidebar_fill(ui: &Ui) -> Color32 {
-    if dark(ui) { Color32::from_rgb(38, 38, 41) } else { Color32::from_rgb(244, 244, 247) }
+    if dark(ui) { Color32::from_rgb(42, 42, 44) } else { Color32::from_rgb(236, 237, 238) }
 }
-/// Fond de la barre de lecture.
-pub fn bar_fill(ui: &Ui) -> Color32 {
-    if dark(ui) { Color32::from_rgb(34, 34, 37) } else { Color32::from_rgb(250, 250, 252) }
+/// Entrée choisie de la barre latérale.
+pub fn sidebar_sel(ui: &Ui) -> Color32 {
+    if dark(ui) { Color32::from_rgb(70, 70, 73) } else { Color32::from_rgb(214, 215, 216) }
+}
+/// Filet entre la barre latérale et le contenu.
+pub fn divider(ui: &Ui) -> Stroke {
+    Stroke::new(1.0, if dark(ui) { Color32::from_rgb(14, 14, 14) } else { Color32::from_rgb(211, 211, 212) })
+}
+/// Fond du mini-lecteur flottant (verre dépoli imité : presque opaque).
+pub fn glass_fill(ui: &Ui) -> Color32 {
+    if dark(ui) { Color32::from_rgba_unmultiplied(48, 48, 50, 242) } else { Color32::from_rgba_unmultiplied(248, 248, 248, 242) }
 }
 /// Fond d'une carte de réglages.
 pub fn card_fill(ui: &Ui) -> Color32 {
@@ -242,28 +273,36 @@ pub fn card_fill(ui: &Ui) -> Color32 {
 pub fn hover_fill(ui: &Ui) -> Color32 { if dark(ui) { Color32::from_white_alpha(10) } else { Color32::from_black_alpha(8) } }
 pub fn selected_fill(ui: &Ui) -> Color32 { if dark(ui) { Color32::from_white_alpha(24) } else { Color32::from_black_alpha(18) } }
 /// Ligne sur deux d'une liste (comme les tableaux de Musique).
-pub fn stripe_fill(ui: &Ui) -> Color32 { if dark(ui) { Color32::from_white_alpha(5) } else { Color32::from_rgb(248, 248, 250) } }
+pub fn stripe_fill(ui: &Ui) -> Color32 { if dark(ui) { Color32::from_rgb(38, 38, 39) } else { Color32::from_rgb(243, 243, 243) } }
 pub fn hairline(ui: &Ui) -> Stroke { ui.visuals().widgets.noninteractive.bg_stroke }
 pub fn weak(ui: &Ui) -> Color32 { ui.visuals().weak_text_color() }
 pub fn ink(ui: &Ui) -> Color32 { ui.visuals().strong_text_color() }
 
-/// Entrée de la barre latérale : icône de couleur, texte, sélection en pastille arrondie.
+/// Entrée de la barre latérale : icône de couleur, texte, sélection en pastille grise arrondie (comme Musique).
 pub fn sidebar_item(ui: &mut Ui, icon: &str, label: &str, badge: Option<String>, selected: bool) -> egui::Response {
-    let h = 30.0;
+    let (resp, icon_rect) = sidebar_row(ui, label, badge, selected);
+    if !icon.is_empty() {
+        ui.painter().text(icon_rect.center(), egui::Align2::CENTER_CENTER, icon, FontId::proportional(18.0), tint());
+    }
+    resp
+}
+
+/// Ligne de la barre latérale sans icône ; renvoie aussi la case où dessiner l'icône ou la pochette.
+pub fn sidebar_row(ui: &mut Ui, label: &str, badge: Option<String>, selected: bool) -> (egui::Response, egui::Rect) {
+    let h = 32.0;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
     let p = ui.painter();
     if selected {
-        p.rect_filled(rect, 7, selected_fill(ui));
+        p.rect_filled(rect, 8, sidebar_sel(ui));
     } else if resp.hovered() {
-        p.rect_filled(rect, 7, hover_fill(ui));
+        p.rect_filled(rect, 8, hover_fill(ui));
     }
     let text = ink(ui);
-    if !icon.is_empty() {
-        p.text(egui::pos2(rect.left() + 18.0, rect.center().y), egui::Align2::CENTER_CENTER, icon, FontId::proportional(16.0), accent());
-    }
-    let x = if icon.is_empty() { rect.left() + 10.0 } else { rect.left() + 36.0 };
-    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(13.0), text);
+    let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 21.0, rect.center().y), egui::vec2(22.0, 22.0));
+    let x = rect.left() + 41.0;
+    let font = FontId::proportional(14.0);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, text);
     let max = rect.right() - x - if badge.is_some() { 30.0 } else { 6.0 };
     let clip = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + max, rect.bottom()));
     p.with_clip_rect(clip).galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, text);
@@ -273,14 +312,14 @@ pub fn sidebar_item(ui: &mut Ui, icon: &str, label: &str, badge: Option<String>,
         p.rect_filled(pill, 8.5, accent());
         p.galley(pill.center() - g.size() / 2.0, g, Color32::WHITE);
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    (resp, icon_rect)
 }
 
 /// Titre de rubrique de la barre latérale (« Bibliothèque »…).
 pub fn sidebar_header(ui: &mut Ui, t: &str) {
-    ui.add_space(12.0);
-    ui.horizontal(|ui| { ui.add_space(10.0); ui.label(w(t, 600.0).size(11.0).color(weak(ui))); });
-    ui.add_space(3.0);
+    ui.add_space(14.0);
+    ui.horizontal(|ui| { ui.add_space(8.0); ui.label(w(t, 600.0).size(11.0).color(weak(ui))); });
+    ui.add_space(4.0);
 }
 
 /// Interrupteur façon macOS.
@@ -438,6 +477,20 @@ pub fn icon_button_rt(ui: &mut Ui, text: RichText, size: f32, color: Color32) ->
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Trois points pleins « ••• » (menu d'un morceau, comme dans Musique).
+pub fn dots(ui: &Ui, center: egui::Pos2, color: Color32, r: f32) {
+    for k in [-1.0, 0.0, 1.0] { ui.painter().circle_filled(center + egui::vec2(k * r * 3.2, 0.0), r, color); }
+}
+
+/// Bouton « ••• ».
+pub fn dots_button(ui: &mut Ui, color: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Plus"));
+    if resp.hovered() { ui.painter().circle_filled(rect.center(), 16.0, hover_fill(ui)); }
+    dots(ui, rect.center(), color, 1.9);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Contrôle segmenté (choix exclusif) façon macOS.
 pub fn segmented(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
     let mut changed = false;
@@ -471,7 +524,7 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
 pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32, id: &str) -> egui::Response {
     let fill = ui.visuals().extreme_bg_color;
     let mut out = None;
-    egui::Frame::new().fill(fill).corner_radius(8).inner_margin(egui::Margin { left: 8, right: 6, top: 0, bottom: 0 }).show(ui, |ui| {
+    egui::Frame::new().fill(fill).corner_radius(14).inner_margin(egui::Margin { left: 10, right: 6, top: 0, bottom: 0 }).show(ui, |ui| {
         ui.set_width(width);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -487,12 +540,12 @@ pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32, id: 
 
 /// Titre de page, avec une ligne d'information discrète à côté.
 pub fn page_title(ui: &mut Ui, t: &str, info: &str) {
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.label(title(t));
         if !info.is_empty() { ui.add_space(4.0); ui.label(RichText::new(info).color(weak(ui))); }
     });
-    ui.add_space(6.0);
+    ui.add_space(10.0);
 }
 
 /// Page vide : grande icône, titre, explication.

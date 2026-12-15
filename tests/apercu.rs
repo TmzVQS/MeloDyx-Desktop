@@ -41,7 +41,7 @@ fn apercu_fenetre() {
         .build_eframe(|cc| melodyx::ui::App::new(cc, core));
     for _ in 0..8 { h.run_steps(1); }
     h.render().expect("rendu").save(out.join("apercu.png")).unwrap();
-    for (label, file) in [("Albums", "albums"), ("Artistes", "artistes"), ("Toutes les playlists", "playlists"), ("Réglages", "reglages"), ("Mes appareils", "appareils"), ("Accueil", "accueil"), ("Récap", "recap"), ("Explorer", "explorer")] {
+    for (label, file) in [("Albums", "albums"), ("Artistes", "artistes"), ("Toutes les playlists", "playlists"), ("Réglages", "reglages"), ("Mes appareils", "appareils"), ("Accueil", "accueil"), ("Récap", "recap"), ("Rechercher", "explorer")] {
         h.get_by_label(label).click();
         for _ in 0..6 { h.run_steps(1); }
         h.render().unwrap().save(out.join(format!("apercu-{file}.png"))).unwrap();

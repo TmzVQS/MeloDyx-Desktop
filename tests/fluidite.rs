@@ -42,7 +42,7 @@ struct Mesure { moyenne: f64, pire: f64 }
 
 /// La souris passe d'une entrée de la barre latérale à l'autre, une image par position.
 fn survol(h: &mut Harness<'_, melodyx::ui::App>, images: usize) -> Mesure {
-    let entrees = ["Accueil", "Explorer", "Récap", "Morceaux", "Albums", "Artistes", "Toutes les playlists", "Téléchargements", "Mes appareils", "Réglages"];
+    let entrees = ["Accueil", "Rechercher", "Récap", "Morceaux", "Albums", "Artistes", "Toutes les playlists", "Téléchargements", "Mes appareils", "Réglages"];
     let mut t = vec![];
     for i in 0..images {
         h.get_all_by_label(entrees[i % entrees.len()]).next().unwrap().hover();
