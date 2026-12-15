@@ -2070,6 +2070,8 @@ impl App {
         let k = |m: Modifiers, key: Key| ctx.input_mut(|i| i.consume_key(m, key));
         if k(cmd, Key::F) { self.go(Page::Search); self.focus_search = true }
         if k(cmd, Key::Comma) { self.go(Page::Settings) }
+        // ⌘W / Ctrl+W ferme la fenêtre sans quitter : la musique continue
+        if k(cmd, Key::W) { close_window(ctx) }
         // Échap ferme d'abord un menu ouvert ou une fenêtre (renommer, infos) : elle leur est laissée
         let esc_owned = egui::Popup::is_any_open(ctx) || self.rename.is_some() || self.edit.is_some();
         if !esc_owned && k(Modifiers::NONE, Key::Escape) {
@@ -2733,6 +2735,7 @@ impl App {
                 (format!("{cmd}F"), "Rechercher"),
                 (format!("{cmd}[   ⌫"), "Retour"),
                 (format!("{cmd},"), "Réglages"),
+                (format!("{cmd}W"), "Fermer la fenêtre (la musique continue)"),
                 (format!("{cmd}+   {cmd}−   {cmd}0"), "Agrandir / réduire / taille normale"),
                 ("?".into(), "Cette aide"),
             ];
@@ -2748,6 +2751,17 @@ impl App {
         });
         if m.should_close() { self.show_shortcuts = false }
     }
+}
+
+/// Ferme la fenêtre sans quitter, comme Musique d'Apple : sur Mac l'appli est masquée et
+/// revient d'un clic sur son icône du Dock ; ailleurs la fenêtre est réduite dans la barre des tâches.
+fn close_window(ctx: &egui::Context) {
+    #[cfg(target_os = "macos")]
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSApplication::sharedApplication(mtm).hide(None);
+        return;
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
 }
 
 fn bars(ui: &mut Ui, data: &[(String, f32)]) {

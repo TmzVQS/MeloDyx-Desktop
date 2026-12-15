@@ -2474,6 +2474,8 @@ dependencies = [
  "lofty",
  "mdns-sd",
  "memmap2",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "qrcode",
  "rand 0.10.4",
  "raw-window-handle",
