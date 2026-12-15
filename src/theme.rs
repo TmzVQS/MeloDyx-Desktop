@@ -531,6 +531,9 @@ pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32, id: 
             ui.label(RichText::new(ic::MAGNIFYING_GLASS).size(14.0).color(weak(ui)));
             let clear_w = if text.is_empty() { 0.0 } else { 20.0 };
             let r = ui.add(egui::TextEdit::singleline(text).id_salt(id).hint_text(hint).frame(egui::Frame::NONE).desired_width(ui.available_width() - clear_w).margin(egui::vec2(2.0, 0.0)).min_size(egui::vec2(0.0, 28.0)).align(egui::Align2::LEFT_CENTER));
+            // Nom lu par VoiceOver / Narrateur (le texte grisé n'en est pas un)
+            let hint_s = hint.to_string();
+            ui.ctx().accesskit_node_builder(r.id, |n| n.set_label(hint_s));
             if !text.is_empty() && icon_button(ui, ic::X_CIRCLE, 12.0, weak(ui)).clicked() { text.clear(); }
             out = Some(r);
         });

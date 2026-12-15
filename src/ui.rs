@@ -52,6 +52,7 @@ pub struct App {
     import_name: String,
     new_name: String,
     rename: Option<(String, String)>,
+    rename_focused: bool,
     recap_period: usize,
     dups: Option<Vec<Vec<crate::model::LocalTrack>>>,
     status: String,
@@ -153,7 +154,7 @@ impl App {
             core, player, page: start, history: vec![], cache: Default::default(), loading: HashSet::new(), query: String::new(),
             submitted: String::new(), filter: youtube::Filter::Songs, lib_filter: String::new(), side: Side::None, pending_load: None,
             pairing: None, pair_input: String::new(), import_link: String::new(), import_text: String::new(), import_name: String::new(),
-            new_name: String::new(), rename: None, recap_period: 1, dups: None, status: String::new(), selected: HashSet::new(), edit: None,
+            new_name: String::new(), rename: None, rename_focused: false, recap_period: 1, dups: None, status: String::new(), selected: HashSet::new(), edit: None,
             media: Default::default(), sort: (SortBy::Added, false), settings_tab: 0, show_shortcuts: false, outputs: vec![], outputs_rx: None, outputs_loaded: false, title_shown: String::new(),
             focus_search: false, settings_dirty: false, maj_check: Default::default(), views: Default::default(), content_rect: egui::Rect::NOTHING, artist_sel: None, lyrics_follow: (String::new(), None), lyrics_user_at: None,
         };
@@ -502,22 +503,6 @@ impl App {
         let weak = theme::weak(ui);
         // En-tête : libellés, filets verticaux, clic pour trier
         let (hr, _) = ui.allocate_exact_size(egui::vec2(w, 24.0), egui::Sense::hover());
-        let heads: [(&str, Option<SortBy>, usize); 8] = [("Titre", Some(SortBy::Title), 0), ("", None, 1), ("Durée", Some(SortBy::Duration), 2), ("Artiste", Some(SortBy::Artist), 3),
-            ("Album", Some(SortBy::Album), 4), ("Année", None, 5), (ic::HEART, None, 6), ("Lectures", Some(SortBy::Plays), 7)];
-        let sep = theme::hairline(ui);
-        for (label, by, k) in heads {
-            let r = egui::Rect::from_min_size(egui::pos2(hr.left() + xs[k], hr.top()), egui::vec2(widths[k], hr.height()));
-            if k != 1 { ui.painter().vline(r.left(), r.y_range().shrink(5.0), sep); }
-            let active = o.sortable && by.is_some_and(|b| self.sort.0 == b);
-            let mut text = label.to_string();
-            if active { text = format!("{text} {}", if self.sort.1 { ic::CARET_UP } else { ic::CARET_DOWN }) }
-            theme::paint_text(ui, r.shrink2(egui::vec2(8.0, 0.0)), RichText::new(text).size(12.5), ink);
-            if o.sortable && let Some(by) = by {
-                let resp = ui.interact(r, ui.scope_id().with(("tri", label)), egui::Sense::click());
-                if resp.clicked() { self.sort = if self.sort.0 == by { (by, !self.sort.1) } else { (by, by != SortBy::Added) } }
-            }
-        }
-        ui.painter().hline(hr.x_range(), hr.bottom(), sep);
         let n = songs.len();
         let (body, _) = ui.allocate_exact_size(egui::vec2(w, row_h * n as f32), egui::Sense::hover());
         let clip = ui.clip_rect();
@@ -569,6 +554,26 @@ impl App {
             resp.context_menu(|ui| self.song_menu(ui, song, local.as_ref(), pl.as_deref()));
             if resp.double_clicked() { action = Some((i, true)) } else if resp.clicked() { action = Some((i, false)) }
         }
+        // En-tête dessiné après les lignes : il reste collé en haut quand on descend dans une longue liste, comme dans Musique
+        let stuck = ui.clip_rect().top() > hr.top();
+        let hr = egui::Rect::from_min_size(egui::pos2(hr.left(), hr.top().max(ui.clip_rect().top())), hr.size());
+        if stuck { ui.painter().rect_filled(hr.expand2(egui::vec2(8.0, 0.0)), 0, ui.visuals().panel_fill); }
+        let heads: [(&str, Option<SortBy>, usize); 8] = [("Titre", Some(SortBy::Title), 0), ("", None, 1), ("Durée", Some(SortBy::Duration), 2), ("Artiste", Some(SortBy::Artist), 3),
+            ("Album", Some(SortBy::Album), 4), ("Année", None, 5), (ic::HEART, None, 6), ("Lectures", Some(SortBy::Plays), 7)];
+        let sep = theme::hairline(ui);
+        for (label, by, k) in heads {
+            let r = egui::Rect::from_min_size(egui::pos2(hr.left() + xs[k], hr.top()), egui::vec2(widths[k], hr.height()));
+            if k != 1 { ui.painter().vline(r.left(), r.y_range().shrink(5.0), sep); }
+            let active = o.sortable && by.is_some_and(|b| self.sort.0 == b);
+            let mut text = label.to_string();
+            if active { text = format!("{text} {}", if self.sort.1 { ic::CARET_UP } else { ic::CARET_DOWN }) }
+            theme::paint_text(ui, r.shrink2(egui::vec2(8.0, 0.0)), RichText::new(text).size(12.5), ink);
+            if o.sortable && let Some(by) = by {
+                let resp = ui.interact(r, ui.scope_id().with(("tri", label)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if resp.clicked() { self.sort = if self.sort.0 == by { (by, !self.sort.1) } else { (by, by != SortBy::Added) } }
+            }
+        }
+        ui.painter().hline(hr.x_range(), hr.bottom(), sep);
         if let Some((i, play)) = action {
             if play { self.play(songs.to_vec(), i, false) }
             else {
@@ -1052,8 +1057,16 @@ impl App {
         let key = (self.lib_version(), self.lib_filter.clone());
         if let Some((k, v)) = &self.views.artists && *k == key { return v.clone() }
         let mut by: std::collections::BTreeMap<String, (String, Vec<LocalTrack>)> = Default::default();
-        for t in self.filtered_tracks() { let a = main_artist(&t.artist); by.entry(norm(&a)).or_insert_with(|| (a, vec![])).1.push(t) }
-        let v = Arc::new(by.into_values().collect::<Vec<_>>());
+        for t in self.filtered_tracks() {
+            let a = main_artist(&t.artist);
+            // Nom sans lettres ni chiffres (« ¥$ ») : gardé tel quel au lieu d'être rangé avec les inconnus
+            let k = { let n = norm(&a); if n.is_empty() { a.trim().to_lowercase() } else { n } };
+            by.entry(k).or_insert_with(|| (a, vec![])).1.push(t)
+        }
+        // Les morceaux sans artiste en fin de liste, comme dans Musique
+        let (mut v, unknown): (Vec<_>, Vec<_>) = by.into_values().partition(|(a, _)| !a.trim().is_empty());
+        v.extend(unknown);
+        let v = Arc::new(v);
         self.views.artists = Some((key, v.clone()));
         v
     }
@@ -1174,8 +1187,7 @@ impl App {
         }
         if songs.is_empty() { theme::empty_state(ui, ic::FUNNEL, "Aucun morceau ne correspond", "Change ou efface le filtre."); return }
         self.track_table(ui, songs, Table { album: true, sortable: true, compact: true, ..Default::default() });
-        ui.add_space(14.0);
-        ui.vertical_centered(|ui| ui.label(RichText::new(format!("{} · {} · {}", plural(tracks.len(), "morceau"), format_duration(dur), file_size(bytes))).size(11.5).color(theme::weak(ui))));
+        let _ = (dur, bytes);
     }
 
     fn page_albums(&mut self, ui: &mut Ui) {
@@ -1235,13 +1247,26 @@ impl App {
                     tracks.sort_by_key(|t| (norm(&t.album), t.disc_number, t.track_number, norm(&t.title)));
                     let songs: Vec<Song> = tracks.iter().map(|t| t.song()).collect();
                     let name = if sel.is_empty() { "Artiste inconnu".to_string() } else { sel.clone() };
-                    ui.horizontal(|ui| {
-                        ui.label(theme::title(&name));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::secondary(ui, ic::SHUFFLE, "Aléatoire").clicked() { self.play(songs.clone(), 0, true) }
-                            if theme::primary(ui, ic::PLAY, "Lire").clicked() { self.play(songs.clone(), 0, false) }
+                    // Nom puis boutons à droite ; s'il manque de place, les boutons passent dessous (avant : ils recouvraient le nom)
+                    let name_w = ui.fonts_mut(|f| f.layout_no_wrap(name.clone(), egui::FontId::proportional(30.0), Color32::WHITE).size().x) + 20.0;
+                    let side = name_w + 240.0 <= ui.available_width();
+                    let buttons = |ui: &mut Ui, app: &mut Self| {
+                        if theme::primary(ui, ic::PLAY, "Lire").clicked() { app.play(songs.clone(), 0, false) }
+                        if theme::secondary(ui, ic::SHUFFLE, "Aléatoire").clicked() { app.play(songs.clone(), 0, true) }
+                    };
+                    if side {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::title(&name));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if theme::secondary(ui, ic::SHUFFLE, "Aléatoire").clicked() { self.play(songs.clone(), 0, true) }
+                                if theme::primary(ui, ic::PLAY, "Lire").clicked() { self.play(songs.clone(), 0, false) }
+                            });
                         });
-                    });
+                    } else {
+                        ui.add(egui::Label::new(theme::title(&name)).wrap());
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| buttons(ui, self));
+                    }
                     // Un bloc par album : pochette et titre, puis ses morceaux
                     let mut albums: Vec<(String, Vec<Song>, i64)> = vec![];
                     for t in &tracks {
@@ -1579,14 +1604,16 @@ impl App {
         theme::page_title(ui, "Téléchargements", &if jobs.is_empty() { String::new() } else { format!("{} en cours ou en attente", jobs.len()) });
         let st = self.core.tools_status.lock().unwrap().clone();
         if !st.is_empty() { ui.label(RichText::new(format!("{}  {st}", ic::INFO)).color(accent())); ui.add_space(6.0); }
-        ui.horizontal(|ui| {
-            let mut paused = *self.core.downloads.paused.lock().unwrap();
+        // Boutons seulement quand ils servent : rien en attente → pas de « Mettre en pause » ni de « Réessayer »
+        let mut paused = *self.core.downloads.paused.lock().unwrap();
+        let failed = jobs.iter().any(|j| matches!(j.state, crate::downloads::JobState::Failed(_)));
+        if !jobs.is_empty() || paused { ui.horizontal(|ui| {
             let (icon, label) = if paused { (ic::PLAY, "Reprendre") } else { (ic::PAUSE, "Mettre en pause") };
             if theme::tool(ui, icon, label).clicked() { paused = !paused; *self.core.downloads.paused.lock().unwrap() = paused }
-            if theme::tool(ui, ic::ARROWS_CLOCKWISE, "Réessayer les échecs").clicked() { self.core.downloads.retry_failed() }
+            if failed && theme::tool(ui, ic::ARROWS_CLOCKWISE, "Réessayer les échecs").clicked() { self.core.downloads.retry_failed() }
             if !jobs.is_empty() && theme::danger(ui, ic::X, "Tout annuler").clicked() { self.core.downloads.clear() }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(RichText::new(format!("yt-dlp {}", self.core.ytdlp_version())).size(11.0).color(theme::weak(ui))); });
-        });
+        }); }
         if jobs.is_empty() { theme::empty_state(ui, ic::DOWNLOAD_SIMPLE, "Rien à télécharger", "Les titres que tu télécharges apparaissent ici pendant le téléchargement."); return }
         ui.add_space(6.0);
         theme::group(ui, "", |g| {
@@ -1949,9 +1976,14 @@ impl App {
         ui.add_space(8.0);
         ui.columns(2, |c| {
             c[0].label(theme::section("Artistes préférés"));
-            for (i, (a, n, m)) in r.artists.iter().enumerate() { c[0].label(format!("{}. {a} — {n} écoutes, {m} min", i + 1)); }
+            for (i, (a, n, m)) in r.artists.iter().enumerate() {
+                let a = if a.trim().is_empty() { "Artiste inconnu" } else { a.as_str() };
+                c[0].label(format!("{}. {a} — {n} écoutes, {m} min", i + 1));
+            }
             c[1].label(theme::section("Titres préférés"));
-            for (i, (t, a, n)) in r.titles.iter().enumerate().take(10) { c[1].label(format!("{}. {t} — {a} ({n})", i + 1)); }
+            for (i, (t, a, n)) in r.titles.iter().enumerate().take(10) {
+                c[1].label(if a.trim().is_empty() { format!("{}. {t} ({n})", i + 1) } else { format!("{}. {t} — {a} ({n})", i + 1) });
+            }
         });
         if !r.new_artists.is_empty() { self.section_head(ui, "Découvertes", None); ui.label(r.new_artists.join(", ")); }
         self.section_head(ui, "Mois par mois", None);
@@ -2038,7 +2070,9 @@ impl App {
         let k = |m: Modifiers, key: Key| ctx.input_mut(|i| i.consume_key(m, key));
         if k(cmd, Key::F) { self.go(Page::Search); self.focus_search = true }
         if k(cmd, Key::Comma) { self.go(Page::Settings) }
-        if k(Modifiers::NONE, Key::Escape) {
+        // Échap ferme d'abord un menu ouvert ou une fenêtre (renommer, infos) : elle leur est laissée
+        let esc_owned = egui::Popup::is_any_open(ctx) || self.rename.is_some() || self.edit.is_some();
+        if !esc_owned && k(Modifiers::NONE, Key::Escape) {
             if self.show_shortcuts { self.show_shortcuts = false } else if self.side != Side::None { self.side = Side::None }
         }
         if typing { return }
@@ -2125,6 +2159,23 @@ impl App {
         if !title.is_empty() {
             let c = if ui.visuals().dark_mode { Color32::from_gray(170) } else { Color32::from_gray(96) };
             bar.label(theme::w(title, 650.0).size(14.0).color(c));
+            // Total toujours visible en haut (avant : tout en bas de la liste) ; « 12 sur 2 134 » quand on filtre
+            let filtering = !self.lib_filter.trim().is_empty();
+            let count = match page {
+                Page::Songs => {
+                    let total = self.core.lib.lock().unwrap().tracks.len();
+                    let shown = self.songs_view().0.len();
+                    let dur: i64 = self.songs_view().0.iter().map(|t| t.duration_sec).sum();
+                    if total == 0 { String::new() }
+                    else if filtering { format!("{} sur {}", nombre(shown), plural_n(total, "morceau")) }
+                    else { format!("{} · {}", plural_n(total, "morceau"), duree_longue(dur)) }
+                }
+                Page::Albums => { let n = self.albums_view().len(); if n == 0 { String::new() } else { plural_n(n, "album") } }
+                Page::Artists => { let n = self.artists_view().len(); if n == 0 { String::new() } else { plural_n(n, "artiste") } }
+                Page::Playlists => { let n = self.core.lib.lock().unwrap().playlists.len(); plural_n(n, "playlist") }
+                _ => String::new(),
+            };
+            if !count.is_empty() { bar.label(RichText::new(count).size(12.5).color(theme::weak(ui))); }
             let songs = page == Page::Songs;
             bar.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
@@ -2600,7 +2651,8 @@ impl App {
                 ui.label(theme::section("Renommer la playlist"));
                 ui.add_space(8.0);
                 let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY).margin(egui::vec2(8.0, 6.0)));
-                r.request_focus();
+                // Le champ reçoit le curseur à l'ouverture seulement (pas à chaque image : on peut cliquer ailleurs)
+                if !self.rename_focused { r.request_focus(); self.rename_focused = true }
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { done = true }
                 ui.add_space(12.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2609,6 +2661,7 @@ impl App {
                 });
             });
             if done && !name.trim().is_empty() { self.core.lib.lock().unwrap().rename(&id, name.trim()) } else if !cancel && !m.should_close() { self.rename = Some((id, name)) }
+            if self.rename.is_none() { self.rename_focused = false }
         }
         // Modifier les infos d'un morceau
         if let Some((file, mut e)) = self.edit.take() {
@@ -2711,6 +2764,26 @@ fn bars(ui: &mut Ui, data: &[(String, f32)]) {
 }
 
 /// « 1 titre », « 3 titres », « 2 morceaux ».
+/// 2134 → « 2 134 » (espace insécable, à la française).
+fn nombre(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() { if i > 0 && (s.len() - i) % 3 == 0 { out.push('\u{a0}') } out.push(c) }
+    out
+}
+
+/// Comme `plural`, avec les milliers séparés.
+fn plural_n(n: usize, word: &str) -> String {
+    let w = if n <= 1 { word.to_string() } else if word.ends_with("eau") { format!("{word}x") } else { format!("{word}s") };
+    format!("{} {w}", nombre(n))
+}
+
+/// Durée totale lisible : « 3 h 12 min », « 5 j 4 h ».
+fn duree_longue(sec: i64) -> String {
+    let (h, m) = (sec / 3600, sec % 3600 / 60);
+    if h >= 48 { format!("{} j {} h", h / 24, h % 24) } else if h > 0 { format!("{h} h {m:02} min") } else { format!("{m} min") }
+}
+
 fn plural(n: usize, word: &str) -> String {
     if n <= 1 { format!("{n} {word}") } else if word.ends_with("eau") { format!("{n} {word}x") } else { format!("{n} {word}s") }
 }

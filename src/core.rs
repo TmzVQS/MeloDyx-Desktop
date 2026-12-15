@@ -81,6 +81,25 @@ impl Default for Settings {
     }
 }
 
+/// Dossier « ecoute » : titres écoutés sans être dans la bibliothèque (lecture automatique, recherche). Ce n'est
+/// qu'un cache (jamais synchronisé) : on garde ce qui a servi dans la semaine, et au plus `max_bytes` (les plus récents).
+pub fn clean_listen_cache(dir: &std::path::Path, max_age_s: u64, max_bytes: u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let now = std::time::SystemTime::now();
+    let mut files: Vec<(std::path::PathBuf, std::time::SystemTime, u64)> = rd.flatten().filter_map(|e| {
+        let m = e.metadata().ok()?;
+        if !m.is_file() { return None }
+        Some((e.path(), m.modified().or_else(|_| m.accessed()).ok()?, m.len()))
+    }).collect();
+    files.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut total = 0u64;
+    for (p, t, len) in files {
+        let old = now.duration_since(t).map(|d| d.as_secs() > max_age_s).unwrap_or(false);
+        total += len;
+        if old || total > max_bytes { let _ = std::fs::remove_file(p); }
+    }
+}
+
 pub fn computer_name() -> String {
     let h = gethostname::gethostname().to_string_lossy().split('.').next().unwrap_or("").to_string();
     if h.is_empty() { "Ordinateur".into() } else { h }
@@ -150,6 +169,8 @@ impl Core {
             maj: Mutex::new(Default::default()), ytdlp_version: Mutex::new((None, String::new(), false)),
         });
         core.save_settings();
+        let ecoute = core.data_dir.join("ecoute");
+        std::thread::spawn(move || clean_listen_cache(&ecoute, 7 * 24 * 3600, 500 << 20));
         core
     }
 

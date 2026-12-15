@@ -62,9 +62,34 @@ fn usage() {
     let v1 = core.settings.lock().unwrap().volume;
     assert!((v1 - v0).abs() < 0.001, "la molette sur la page Réglages a changé le volume ({v0} → {v1})");
 
-    // ── Paroles : lancer la lecture, aller à 1 min, ouvrir les paroles ──
+    // ── Échap ferme le menu de tri (avant : l'appli gardait la touche pour elle) ──
     h.get_by_label("Morceaux").click();
     etapes(&mut h, 4);
+    h.get_by_label("Trier").click();
+    etapes(&mut h, 3);
+    assert!(h.query_by(|n| n.label().is_some_and(|l| l.contains("Tout lire"))).is_some(), "menu de tri ouvert");
+    h.key_press(egui::Key::Escape);
+    etapes(&mut h, 3);
+    assert!(h.query_by(|n| n.label().is_some_and(|l| l.contains("Tout lire"))).is_none(), "Échap ne ferme pas le menu de tri");
+
+    // ── Total en haut de la page Morceaux, toujours visible ──
+    let total = h.query_all_by_label("1 morceau · 3 min").map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top())).expect("nombre de morceaux en haut");
+    assert!(total.top() < 60.0, "le nombre de morceaux n'est pas en haut ({total:?})");
+
+    // ── Filtre : taper dans « Rechercher dans Morceaux » ──
+    h.get_by_label("Rechercher dans Morceaux").click();
+    etapes(&mut h, 2);
+    h.get_by_label("Rechercher dans Morceaux").type_text("zzz");
+    etapes(&mut h, 4);
+    assert!(h.query_by_label("0 sur 1 morceau").is_some(), "le filtre ne reçoit pas la saisie ou le compte n'est pas mis à jour");
+    h.get_by_label("Rechercher dans Morceaux").focus();
+    for _ in 0..3 { h.key_press(egui::Key::Backspace); }
+    etapes(&mut h, 4);
+    assert!(h.query_all_by_label("1 morceau · 3 min").next().is_some(), "le total ne revient pas après avoir vidé le filtre");
+    h.key_press(egui::Key::Escape);
+    etapes(&mut h, 2);
+
+    // ── Paroles : lancer la lecture, aller à 1 min, ouvrir les paroles (on est déjà sur Morceaux) ──
     h.get_by_label("Trier").click();
     etapes(&mut h, 3);
     h.get_by(|n| n.label().is_some_and(|l| l.contains("Tout lire"))).click();
