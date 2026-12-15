@@ -562,17 +562,29 @@ pub fn empty_state(ui: &mut Ui, icon: &str, t: &str, text: &str) {
     ui.add_space(20.0);
 }
 
-/// Curseur fin (volume) : piste grise, partie remplie, bouton visible au survol. La molette le règle aussi.
-pub fn thin_slider(ui: &mut Ui, value: &mut f32, width: f32) -> egui::Response {
+/// Curseur fin (volume) : piste grise, partie remplie, bouton visible au survol.
+pub fn thin_slider(ui: &mut Ui, value: &mut f32, width: f32) -> egui::Response { thin_slider_ex(ui, value, width, false) }
+
+/// Idem, réglable aussi à la molette (seulement hors d'une page qui défile : sinon faire défiler la page au-dessus
+/// du curseur changeait le volume). La molette est alors gardée pour le curseur.
+pub fn thin_slider_wheel(ui: &mut Ui, value: &mut f32, width: f32) -> egui::Response { thin_slider_ex(ui, value, width, true) }
+
+fn thin_slider_ex(ui: &mut Ui, value: &mut f32, width: f32, wheel: bool) -> egui::Response {
     let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::click_and_drag());
+    let v0 = *value as f64;
+    resp.widget_info(|| egui::WidgetInfo::slider(true, v0, "Volume"));
     let track = egui::Rect::from_center_size(rect.center(), egui::vec2(width - 10.0, 4.0));
     if let Some(p) = resp.interact_pointer_pos() && (resp.dragged() || resp.clicked() || resp.is_pointer_button_down_on()) {
         *value = ((p.x - track.left()) / track.width()).clamp(0.0, 1.0);
         resp.mark_changed();
     }
-    if resp.hovered() {
+    if wheel && resp.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y + i.smooth_scroll_delta.x);
-        if scroll.abs() > 0.1 { *value = (*value + scroll / 400.0).clamp(0.0, 1.0); resp.mark_changed(); }
+        if scroll.abs() > 0.1 {
+            *value = (*value + scroll / 400.0).clamp(0.0, 1.0);
+            resp.mark_changed();
+            ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+        }
     }
     let active = resp.hovered() || resp.dragged();
     let p = ui.painter();

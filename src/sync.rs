@@ -193,14 +193,25 @@ pub fn start_server(host: Arc<dyn SyncHost>, port: u16) -> anyhow::Result<Server
         .map_err(|e| anyhow::anyhow!("serveur : {e}"))?;
     let port = server.server_addr().to_ip().map(|a| a.port()).unwrap_or(0);
     let server = Arc::new(server);
-    for _ in 0..4 {
-        let (s, h) = (server.clone(), host.clone());
-        std::thread::spawn(move || {
-            for req in s.incoming_requests() {
-                handle(&*h, req);
+    // Une demande = un fil : un envoi interrompu en plein milieu (téléphone mis en veille, Wi-Fi perdu) attend la suite
+    // sans fin, et avec 4 fils partagés, 4 envois bloqués suffisaient pour que plus rien ne réponde (jumelage compris).
+    // Au-delà de 64 demandes en cours, les suivantes sont refusées tout de suite (503) au lieu d'attendre.
+    static EN_COURS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    struct Fin;
+    impl Drop for Fin { fn drop(&mut self) { EN_COURS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst); } }
+    let (s, h) = (server.clone(), host.clone());
+    std::thread::spawn(move || {
+        for req in s.incoming_requests() {
+            if EN_COURS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 64 {
+                EN_COURS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                h.log("Synchro : trop de demandes en cours, une est refusée".into());
+                reply(req, 503, vec![], "text/plain");
+                continue;
             }
-        });
-    }
+            let h = h.clone();
+            std::thread::spawn(move || { let _fin = Fin; handle(&*h, req) });
+        }
+    });
     Ok(Server { port, _server: server })
 }
 

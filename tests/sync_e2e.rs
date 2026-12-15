@@ -164,3 +164,28 @@ fn appareil_injoignable() {
     p.host = Some("inexistant.invalid".into());
     assert!(matches!(sync(&*pc, &p, &["m4a"], &|_| {}), Err(SyncError::Unreachable)));
 }
+
+/// Des envois interrompus en plein milieu (téléphone mis en veille, Wi-Fi perdu) ne doivent pas bloquer le serveur :
+/// avant, 4 envois bloqués suffisaient à ce que plus rien ne réponde, jumelage compris.
+#[test]
+fn envois_interrompus_ne_bloquent_pas_le_jumelage() {
+    use std::io::Write;
+    let mac = Host::new("Mac", "macOS");
+    let port = mac.port.load(Ordering::Relaxed);
+    let mut bloques = vec![];
+    for _ in 0..8 {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        // En-têtes annonçant 1 Mo, puis plus rien
+        s.write_all(b"PUT /v1/morceaux/x HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\nabc").unwrap();
+        bloques.push(s);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let pc = Host::new("PC", "Windows");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let link = mac.link();
+    let pc2 = pc.clone();
+    std::thread::spawn(move || { let _ = tx.send(pair(&*pc2, &Peer::from_link(&link).unwrap()).is_ok()); });
+    let ok = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or(false);
+    drop(bloques);
+    assert!(ok, "le jumelage n'aboutit pas quand des envois sont restés en plan");
+}

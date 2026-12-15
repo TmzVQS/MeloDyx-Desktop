@@ -75,6 +75,9 @@ pub struct App {
     content_rect: egui::Rect,
     /// Artiste choisi dans la liste de la page Artistes.
     artist_sel: Option<String>,
+    /// Paroles : (morceau, ligne vers laquelle on a défilé) et moment où l'utilisateur a fait défiler lui-même.
+    lyrics_follow: (String, Option<usize>),
+    lyrics_user_at: Option<std::time::Instant>,
 }
 
 /// Image d'une vignette ou d'un en-tête.
@@ -152,7 +155,7 @@ impl App {
             pairing: None, pair_input: String::new(), import_link: String::new(), import_text: String::new(), import_name: String::new(),
             new_name: String::new(), rename: None, recap_period: 1, dups: None, status: String::new(), selected: HashSet::new(), edit: None,
             media: Default::default(), sort: (SortBy::Added, false), settings_tab: 0, show_shortcuts: false, outputs: vec![], outputs_rx: None, outputs_loaded: false, title_shown: String::new(),
-            focus_search: false, settings_dirty: false, maj_check: Default::default(), views: Default::default(), content_rect: egui::Rect::NOTHING, artist_sel: None,
+            focus_search: false, settings_dirty: false, maj_check: Default::default(), views: Default::default(), content_rect: egui::Rect::NOTHING, artist_sel: None, lyrics_follow: (String::new(), None), lyrics_user_at: None,
         };
         if app.player.current().is_some() { app.pending_load = Some((app.player.index, play_on_start, app.player.restore_position())) }
         app
@@ -2276,7 +2279,7 @@ impl App {
                     let mi = if self.player.muted { ic::SPEAKER_SIMPLE_X } else { ic::SPEAKER_SIMPLE_LOW };
                     if theme::icon_button(ui, mi, 14.0, theme::weak(ui)).on_hover_text(if self.player.muted { "Rétablir le son" } else { "Couper le son" }).clicked() { self.toggle_mute() }
                     let mut v = if self.player.muted { 0.0 } else { self.player.volume };
-                    if theme::thin_slider(ui, &mut v, 150.0).changed() { self.set_volume(v) }
+                    if theme::thin_slider_wheel(ui, &mut v, 150.0).changed() { self.set_volume(v) }
                     ui.label(RichText::new(ic::SPEAKER_SIMPLE_HIGH).size(14.0).color(theme::weak(ui)));
                 });
             });
@@ -2396,6 +2399,16 @@ impl App {
                     Some(Some(l)) => {
                         let now = (self.player.position() * 1000.0) as i64;
                         let cur = l.index_at(now);
+                        // Suivre la ligne en cours seulement quand elle change, et pas pendant 5 s après que l'on a fait
+                        // défiler soi-même (avant, la ligne était recentrée à chaque image : la molette était annulée).
+                        if self.lyrics_follow.0 != key { self.lyrics_follow = (key.clone(), None); self.lyrics_user_at = None }
+                        let area = ui.available_rect_before_wrap();
+                        let touched = ui.rect_contains_pointer(area) && ui.input(|i| i.smooth_scroll_delta.y.abs() > 0.0
+                            || (i.pointer.primary_down() && i.pointer.is_decidedly_dragging()));
+                        if touched { self.lyrics_user_at = Some(std::time::Instant::now()); self.lyrics_follow.1 = None }
+                        let follow = self.lyrics_user_at.is_none_or(|t| t.elapsed().as_secs_f32() > 5.0);
+                        if !follow { ui.ctx().request_repaint_after(std::time::Duration::from_millis(500)) }
+                        let mut seek = None;
                         egui::ScrollArea::vertical().id_salt("paroles").auto_shrink([false; 2]).show(ui, |ui| {
                             // Comme Musique : grandes lignes en gras, la ligne en cours bien noire, les autres estompées
                             ui.spacing_mut().item_spacing.y = 16.0;
@@ -2406,11 +2419,13 @@ impl App {
                                 let col = if is { theme::ink(ui) } else { theme::ink(ui).gamma_multiply(0.28) };
                                 let r = ui.add(egui::Label::new(theme::w(if line.is_empty() { "♪" } else { line }, 760.0).size(24.0).color(col)).sense(egui::Sense::click()))
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if is { r.scroll_to_me(Some(egui::Align::Center)) }
-                                if r.clicked() { self.player.seek(*t as f64 / 1000.0) }
+                                if is && follow && self.lyrics_follow.1 != Some(i) { r.scroll_to_me(Some(egui::Align::Center)); self.lyrics_follow.1 = Some(i) }
+                                if r.clicked() { seek = Some(*t) }
                             }
                             ui.add_space(80.0);
                         });
+                        // Un clic sur une ligne y va, et les paroles se remettent à suivre
+                        if let Some(t) = seek { self.player.seek(t as f64 / 1000.0); self.lyrics_user_at = None; self.lyrics_follow.1 = None }
                     }
                 }
             }
