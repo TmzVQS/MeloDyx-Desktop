@@ -1137,7 +1137,7 @@ impl App {
             let lib = self.core.lib.lock().unwrap();
             let p = lib.playlist(id)?.clone();
             let songs = lib.songs_of(&p);
-            let missing: Vec<Song> = lib.missing(&songs).into_iter().filter(|s| s.youtube_id().is_some()).collect();
+            let missing: Vec<Song> = lib.missing_any(&songs).into_iter().filter(|s| s.youtube_id().is_some()).collect();
             Arc::new((p, songs, missing))
         };
         self.views.playlist = Some((key, v.clone()));
@@ -1499,7 +1499,7 @@ impl App {
             None => { ui.add_space(30.0); ui.spinner(); }
             Some(Err(e)) => theme::empty_state(ui, ic::CLOUD_SLASH, "Album indisponible", &e),
             Some(Ok(p)) => {
-                let missing = self.core.lib.lock().unwrap().missing(&p.songs);
+                let missing = self.core.lib.lock().unwrap().missing_any(&p.songs);
                 let pid = id.to_string();
                 let pp = p.clone();
                 let detail = [p.subtitle.clone(), p.second_subtitle.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");

@@ -614,7 +614,8 @@ impl SyncHost for HostRef {
     }
     fn fetch_for_peer(&self, songs: Vec<Song>) {
         let total = songs.len();
-        let songs = self.0.lib.lock().unwrap().missing(&songs);
+        // Demandé exprès par le téléphone : même un titre supprimé récemment (remis à la main là-bas)
+        let songs = self.0.lib.lock().unwrap().missing_any(&songs);
         // Déjà tous ici : à envoyer tout de suite
         if songs.len() < total { self.0.sync_soon() }
         demandes().lock().unwrap().extend(songs.iter().map(|s| s.id.clone()));

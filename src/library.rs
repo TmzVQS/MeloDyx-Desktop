@@ -118,8 +118,21 @@ impl Library {
     pub fn missing(&self, songs: &[Song]) -> Vec<Song> {
         let idx = crate::sync::SongIndex::new(self.tracks.iter().map(|t| (t.title.as_str(), t.artist.as_str(), t.duration_sec)));
         let have = self.ids();
-        // Un titre supprimé ces derniers jours n'est pas retéléchargé automatiquement
-        songs.iter().filter(|s| !have.contains(&s.id) && !idx.has(&s.title, &s.artist, s.dur) && !self.was_deleted(&s.id, &s.title, &s.artist, s.dur, 0)).cloned().collect()
+        // Un titre supprimé ces derniers jours n'est pas retéléchargé automatiquement, sauf si on l'a remis
+        // soi-même dans une playlist depuis
+        songs.iter().filter(|s| !have.contains(&s.id) && !idx.has(&s.title, &s.artist, s.dur)
+            && (!self.was_deleted(&s.id, &s.title, &s.artist, s.dur, 0) || self.readded(&s.id))).cloned().collect()
+    }
+    /// Demande explicite (un téléphone qui veut ces titres) : seulement ceux qui ne sont pas déjà là.
+    pub fn missing_any(&self, songs: &[Song]) -> Vec<Song> {
+        let idx = crate::sync::SongIndex::new(self.tracks.iter().map(|t| (t.title.as_str(), t.artist.as_str(), t.duration_sec)));
+        let have = self.ids();
+        songs.iter().filter(|s| !have.contains(&s.id) && !idx.has(&s.title, &s.artist, s.dur)).cloned().collect()
+    }
+    /// Remis à la main dans une playlist après sa suppression : on le veut de nouveau.
+    pub fn readded(&self, id: &str) -> bool {
+        let Some(gone) = self.deleted.iter().filter(|d| d.id == id).map(|d| d.at).max() else { return false };
+        self.playlists.iter().any(|p| p.entries.iter().any(|e| e.id == id && e.at > gone))
     }
     /// Le morceau tel qu'affiché (corrections appliquées), en une seule prise du verrou.
     pub fn display_of(&self, id: &str) -> Option<LocalTrack> { self.track(id).map(|t| self.display(t)) }
@@ -170,10 +183,15 @@ impl Library {
     /// restent « à télécharger » et reviennent en double au bout de 8 jours.
     pub fn drop_deleted_from_playlists(&mut self) {
         let have: HashSet<String> = self.tracks.iter().map(|t| t.id.clone()).collect();
-        let dead: HashSet<String> = self.deleted.iter().map(|d| d.id.clone()).filter(|id| !have.contains(id)).collect();
+        let mut dead: std::collections::HashMap<String, Millis> = std::collections::HashMap::new();
+        for d in self.deleted.iter().filter(|d| !have.contains(&d.id)) {
+            let at = dead.entry(d.id.clone()).or_insert(0);
+            *at = (*at).max(d.at);
+        }
         if dead.is_empty() { return }
+        // Un titre remis à la main après sa suppression (ajouté plus tard) reste : c'est un choix
         let todo: Vec<(String, HashSet<String>)> = self.playlists.iter()
-            .map(|p| (p.id.clone(), p.entries.iter().filter(|e| dead.contains(&e.id)).map(|e| e.id.clone()).collect::<HashSet<String>>()))
+            .map(|p| (p.id.clone(), p.entries.iter().filter(|e| dead.get(&e.id).is_some_and(|&gone| e.at <= gone)).map(|e| e.id.clone()).collect::<HashSet<String>>()))
             .filter(|(_, ids)| !ids.is_empty()).collect();
         for (id, ids) in todo { self.remove(&id, &ids) }
     }
