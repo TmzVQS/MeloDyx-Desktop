@@ -2488,15 +2488,21 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+    /// Appelé à chaque passe, et aussi quand la fenêtre est cachée (⌘W) ou réduite, où `ui` ne l'est plus :
+    /// la lecture (morceau suivant, touches multimédia) doit donc avancer ici.
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(windows)]
         let hwnd = {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             frame.window_handle().ok().and_then(|h| match h.as_raw() { RawWindowHandle::Win32(w) => Some(w.hwnd.get() as *mut std::ffi::c_void), _ => None })
         };
         #[cfg(not(windows))]
-        let hwnd = None;
-        self.drive_media(&ui.ctx().clone(), hwnd);
+        let (hwnd, _) = (None, frame);
+        self.drive_media(ctx, hwnd);
+        self.drive_player();
+        if self.player.playing || self.player.loading { ctx.request_repaint_after(std::time::Duration::from_millis(250)) }
+    }
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.ui_app(ui, frame)
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.player.save(); if self.settings_dirty { self.core.save_settings() } }
@@ -2538,8 +2544,7 @@ impl App {
         self.shortcuts(&ctx);
         self.poll_outputs();
         self.expire_views();
-        self.drive_player();
-        if self.player.playing || self.player.loading { ctx.request_repaint_after(std::time::Duration::from_millis(250)) }
+        // Lecture et touches multimédia : dans `logic`, qui tourne aussi fenêtre cachée
         // Réglages modifiés en continu (volume, zoom) : enregistrés quand on lâche la souris
         let zoom = ctx.zoom_factor();
         { let mut s = self.core.settings.lock().unwrap(); if (s.zoom - zoom).abs() > 0.01 { s.zoom = zoom; self.settings_dirty = true } }
