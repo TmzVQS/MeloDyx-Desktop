@@ -5,7 +5,7 @@ fn main() -> eframe::Result {
     let core = melodyx::core::Core::open();
     core.start();
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default().with_title("MéloDyx").with_inner_size([1240.0, 820.0]).with_min_inner_size([900.0, 600.0])
+        viewport: eframe::egui::ViewportBuilder::default().with_title("MéloDyx").with_app_id("melodyx").with_inner_size([1240.0, 820.0]).with_min_inner_size([900.0, 600.0])
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).unwrap_or_default()),
         ..Default::default()
     };
