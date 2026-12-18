@@ -62,7 +62,7 @@ impl Tools {
     pub fn pot_plugins(&self) -> PathBuf { self.dir.join("greffons") }
     fn pot_ready_mark(&self) -> PathBuf { self.dir.join(format!("bgutil-{POT_VERSION}.pret")) }
     pub fn pot_ready(&self) -> bool {
-        self.pot_ready_mark().exists() && self.pot_plugins().join(POT_PLUGIN_ZIP).exists() && self.pot_server().join("node_modules").is_dir()
+        self.pot_ready_mark().exists() && self.pot_plugins().join(POT_PLUGIN_ZIP).exists() && pot_modules_ok(&self.pot_server())
     }
 
     /// Arguments yt-dlp qui branchent le générateur (rien s'il n'est pas installé : yt-dlp marche comme avant).
@@ -101,13 +101,25 @@ impl Tools {
             std::fs::rename(&inner, &root)?;
             let _ = std::fs::remove_dir_all(&tmp);
         }
-        let out = command(self.deno()).arg("install").arg("--frozen").current_dir(self.pot_server())
-            .env("DENO_NO_PROMPT", "1").env("DENO_NO_UPDATE_CHECK", "1").output()?;
-        if !out.status.success() || !self.pot_server().join("node_modules").is_dir() {
-            anyhow::bail!("deno install : {}", String::from_utf8_lossy(&out.stderr).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("échec"));
+        // Pas de scripts d'installation : « canvas » (dessin, inutile ici) voudrait se compiler et ferait tout échouer
+        let _ = std::fs::write(self.pot_server().join("deno.json"), b"{}\n");
+        let log = self.dir.join("bgutil-installation.log");
+        let _ = std::fs::write(&log, b"");
+        let mut last = String::new();
+        for frozen in [true, false] {
+            let mut cmd = command(self.deno());
+            cmd.arg("install");
+            if frozen { cmd.arg("--frozen"); }
+            match run_logged(cmd.current_dir(self.pot_server()).env("DENO_NO_PROMPT", "1").env("DENO_NO_UPDATE_CHECK", "1"), &log, 600) {
+                Ok(()) if pot_modules_ok(&self.pot_server()) => {
+                    std::fs::write(self.pot_ready_mark(), b"")?;
+                    return Ok(())
+                }
+                Ok(()) => last = "modules incomplets".into(),
+                Err(e) => last = e.to_string(),
+            }
         }
-        std::fs::write(self.pot_ready_mark(), b"")?;
-        Ok(())
+        anyhow::bail!("deno install : {last} (détails : {})", log.display())
     }
 
     pub fn ready(&self) -> bool {
@@ -257,6 +269,34 @@ pub fn download(url: &str, dest: &Path) -> anyhow::Result<()> {
         std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755))?;
     }
     Ok(())
+}
+
+/// Les modules dont le script a besoin sont là (pas seulement le cache .deno d'une installation interrompue).
+fn pot_modules_ok(server: &Path) -> bool {
+    ["bgutils-js", "jsdom", "youtubei.js", "commander"].iter().all(|m| server.join("node_modules").join(m).exists())
+}
+
+/// Lance la commande, sortie ajoutée au journal, arrêtée au bout de `secs` secondes.
+fn run_logged(cmd: &mut Command, log: &Path, secs: u64) -> anyhow::Result<()> {
+    use std::io::Write;
+    let f = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
+    let _ = writeln!(&f, "$ {cmd:?}");
+    let mut child = cmd.stdin(std::process::Stdio::null()).stdout(f.try_clone()?).stderr(f.try_clone()?).spawn()?;
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(st) = child.try_wait()? {
+            let _ = writeln!(&f, "→ {st}");
+            anyhow::ensure!(st.success(), "code {st}");
+            return Ok(())
+        }
+        if start.elapsed().as_secs() > secs {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = writeln!(&f, "→ arrêté (trop long)");
+            anyhow::bail!("trop long");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
 }
 
 /// Extrait toute l'archive dans `dest` (chemins hors du dossier refusés).

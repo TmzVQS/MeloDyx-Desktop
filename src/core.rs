@@ -275,7 +275,15 @@ impl Core {
                             // Demandé par un téléphone : il l'aura tout de suite, sans attendre la synchro des 5 minutes
                             if demandes().lock().unwrap().remove(&song.id) { c2.sync_soon() }
                         }
-                        Err(e) => c2.downloads.finished(&song.id, Err(e)),
+                        Err(e) => {
+                            c2.downloads.finished(&song.id, Err(e));
+                            // Cookies illisibles : plus utilisés, même après un redémarrage
+                            if c2.downloads.cookie_error.lock().unwrap().is_some() && c2.downloads.cookies_browser.lock().unwrap().is_empty()
+                                && !c2.settings.lock().unwrap().cookies_browser.is_empty() {
+                                c2.settings.lock().unwrap().cookies_browser.clear();
+                                c2.save_settings();
+                            }
+                        }
                     }
                     c2.repaint();
                 });

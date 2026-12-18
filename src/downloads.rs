@@ -39,6 +39,8 @@ pub struct Downloads {
     pub blocked: Mutex<Option<Blocked>>,
     /// Navigateur dont yt-dlp reprend les cookies YouTube (après la vérification faite dedans), vide = aucun.
     pub cookies_browser: Mutex<String>,
+    /// Les cookies du navigateur n'ont pas pu être lus (message de yt-dlp) : ils ne sont plus utilisés.
+    pub cookie_error: Mutex<Option<String>>,
 }
 
 /// Blocage « robot » de YouTube.
@@ -60,7 +62,7 @@ pub const BLOCK_RETRY_MS: i64 = 30 * 60_000;
 impl Downloads {
     pub fn new() -> Arc<Downloads> {
         Arc::new(Downloads { jobs: Mutex::new(VecDeque::new()), running: Mutex::new(0), paused: Mutex::new(false), status: Mutex::new(String::new()),
-                         blocked: Mutex::new(None), cookies_browser: Mutex::new(String::new()) })
+                         blocked: Mutex::new(None), cookies_browser: Mutex::new(String::new()), cookie_error: Mutex::new(None) })
     }
 
     pub fn enqueue(&self, songs: Vec<Song>, playlist: Option<String>, have: &std::collections::HashSet<String>) -> usize {
@@ -115,8 +117,14 @@ impl Downloads {
                 // Un titre est passé : YouTube a relâché le blocage
                 *self.blocked.lock().unwrap() = None;
             }
-            // Refus « robot », ou cookies du navigateur illisibles (trousseau refusé…) : la file attend
-            Err(e) if is_bot_check(&e) || e.to_lowercase().contains("cookie") => {
+            // Cookies du navigateur illisibles (macOS refuse l'accès au dossier du navigateur, trousseau refusé…) :
+            // on continue sans eux, le titre repart tout de suite
+            Err(e) if is_cookie_error(&e) => {
+                self.cookies_browser.lock().unwrap().clear();
+                *self.cookie_error.lock().unwrap() = Some(e);
+                self.set(id, JobState::Waiting);
+            }
+            Err(e) if is_bot_check(&e) => {
                 // Pas un échec du titre : il attend la fin du blocage
                 self.set(id, JobState::Waiting);
                 let mut b = self.blocked.lock().unwrap();
@@ -257,6 +265,13 @@ pub fn is_bot_check(err: &str) -> bool {
     e.contains("not a bot") || (e.contains("sign in to confirm") && !e.contains("your age"))
 }
 
+/// yt-dlp n'a pas pu lire les cookies du navigateur (dossier introuvable ou interdit, déchiffrement refusé).
+pub fn is_cookie_error(err: &str) -> bool {
+    let e = err.to_lowercase();
+    !is_bot_check(err) && (e.contains("cookies database") || e.contains("cookie") && (e.contains("decrypt") || e.contains("keyring")
+        || e.contains("keychain") || e.contains("permission") || e.contains("not permitted") || e.contains("could not")))
+}
+
 pub fn is_age_restricted(err: &str) -> bool {
     let e = err.to_lowercase();
     e.contains("confirm your age") || e.contains("age-restricted") || e.contains("age restricted") || e.contains("inappropriate for some users")
@@ -292,12 +307,15 @@ mod tests {
         d.finished(&probe.id, Ok(()));
         assert!(d.blocked().is_none(), "levé après une réussite");
         assert!(d.take_next(6).is_some() && d.take_next(6).is_some(), "la file repart");
-        // Cookies du navigateur illisibles : la file attend aussi
+        // Cookies du navigateur illisibles : sans cookies, le titre repart (pas de blocage)
         let d = Downloads::new();
+        *d.cookies_browser.lock().unwrap() = "brave".into();
         d.enqueue(vec![song("ddddddddddd")], None, &have);
         let x = d.take_next(1).unwrap();
-        d.finished(&x.id, Err("could not find brave cookies database in \"/Users/x/Library\"".into()));
-        assert!(d.blocked().is_some() && d.snapshot()[0].state == JobState::Waiting);
+        d.finished(&x.id, Err("could not find brave cookies database in \"/Users/gls/Library/Application Support/BraveSoftware/Brave-Browser\"".into()));
+        assert!(d.blocked().is_none() && d.snapshot()[0].state == JobState::Waiting);
+        assert!(d.cookies_browser.lock().unwrap().is_empty() && d.cookie_error.lock().unwrap().is_some());
+        assert!(d.take_next(1).is_some(), "repart sans cookies");
         // Un autre échec reste un échec du titre
         let d = Downloads::new();
         d.enqueue(vec![song("eeeeeeeeeee")], None, &have);

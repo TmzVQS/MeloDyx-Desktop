@@ -213,7 +213,17 @@ impl Player {
 
     /// Ouvre le fichier du morceau `index` et le lit (avec fondu si demandé).
     pub fn load(&mut self, index: usize, path: &std::path::Path, gain_db: f64, start_at: f64, autoplay: bool) {
-        if self.voices.is_empty() { return }
+        // Sortie audio absente (pas prête au lancement de l'appli, enceinte débranchée…) : on la rouvre maintenant.
+        // Avant, le morceau restait sur « Chargement… » pour toujours.
+        if self.voices.is_empty() {
+            let out = self.output.clone();
+            self.set_output(&out);
+        }
+        if self.voices.is_empty() {
+            self.loading = false;
+            self.error = Some("Aucune sortie audio : vérifie le son du Mac (Réglages › Son › Sortie audio)".into());
+            return
+        }
         let crossfading = self.playing && self.crossfade > 0.0 && index == self.index + 1 && self.position() > 5.0;
         self.index = index;
         self.error = None;

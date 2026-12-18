@@ -1609,6 +1609,10 @@ impl App {
         theme::page_title(ui, "Téléchargements", &if jobs.is_empty() { String::new() } else { format!("{} en cours ou en attente", jobs.len()) });
         let st = self.core.tools_status.lock().unwrap().clone();
         if !st.is_empty() { ui.label(RichText::new(format!("{}  {st}", ic::INFO)).color(accent())); ui.add_space(6.0); }
+        if let Some(e) = self.core.downloads.cookie_error.lock().unwrap().clone() {
+            ui.label(RichText::new(format!("{}  Les cookies du navigateur n'ont pas pu être lus, MéloDyx télécharge sans eux. (macOS peut refuser à MéloDyx l'accès aux données du navigateur.) Détail : {e}", ic::INFO)).size(11.0).color(theme::weak(ui)));
+            ui.add_space(6.0);
+        }
         if let Some(b) = self.core.downloads.blocked() { self.robot_check(ui, &b) }
         // Boutons seulement quand ils servent : rien en attente → pas de « Mettre en pause » ni de « Réessayer »
         let mut paused = *self.core.downloads.paused.lock().unwrap();
