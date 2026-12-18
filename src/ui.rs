@@ -64,6 +64,8 @@ pub struct App {
     settings_tab: usize,
     /// Vidéo choisie pour la vérification YouTube (lien ou identifiant), vide = celle refusée.
     robot_video: String,
+    /// Navigateur choisi dans l'encadré de vérification (vide = celui des réglages).
+    robot_browser: String,
     show_shortcuts: bool,
     outputs: Vec<String>,
     /// Liste des sorties audio en cours de lecture (en arrière-plan : elle peut prendre une seconde).
@@ -157,7 +159,7 @@ impl App {
             submitted: String::new(), filter: youtube::Filter::Songs, lib_filter: String::new(), side: Side::None, pending_load: None,
             pairing: None, pair_input: String::new(), import_link: String::new(), import_text: String::new(), import_name: String::new(),
             new_name: String::new(), rename: None, rename_focused: false, recap_period: 1, dups: None, status: String::new(), selected: HashSet::new(), edit: None,
-            media: Default::default(), sort: (SortBy::Added, false), settings_tab: 0, robot_video: String::new(), show_shortcuts: false, outputs: vec![], outputs_rx: None, outputs_loaded: false, title_shown: String::new(),
+            media: Default::default(), sort: (SortBy::Added, false), settings_tab: 0, robot_video: String::new(), robot_browser: String::new(), show_shortcuts: false, outputs: vec![], outputs_rx: None, outputs_loaded: false, title_shown: String::new(),
             focus_search: false, settings_dirty: false, maj_check: Default::default(), views: Default::default(), content_rect: egui::Rect::NOTHING, artist_sel: None, lyrics_follow: (String::new(), None), lyrics_user_at: None,
         };
         if app.player.current().is_some() { app.pending_load = Some((app.player.index, play_on_start, app.player.restore_position())) }
@@ -1619,6 +1621,7 @@ impl App {
         }); }
         if jobs.is_empty() { theme::empty_state(ui, ic::DOWNLOAD_SIMPLE, "Rien à télécharger", "Les titres que tu télécharges apparaissent ici pendant le téléchargement."); return }
         ui.add_space(6.0);
+        let blocked = self.core.downloads.blocked().is_some();
         theme::group(ui, "", |g| {
             for j in jobs {
                 let help = match &j.state {
@@ -1629,6 +1632,16 @@ impl App {
                 };
                 g.row(&format!("{} — {}", j.song.title, j.song.artist), &help, |ui| {
                     if theme::icon_button(ui, ic::X, 13.0, theme::weak(ui)).on_hover_text("Annuler").clicked() { self.core.downloads.cancel(&j.song.id) }
+                    // Bloqué par YouTube : chaque titre peut servir à la vérification, ouvert dans le navigateur choisi
+                    if blocked && let Some(id) = j.song.youtube_id() {
+                        let id = id.to_string();
+                        let r = theme::icon_button(ui, ic::GLOBE, 14.0, accent()).on_hover_text("Ouvrir ce titre dans le navigateur pour la vérification");
+                        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Ouvrir pour la vérification"));
+                        if r.clicked() {
+                            open_in_browser(&self.robot_browser(), &robot_url(&id, &id));
+                            self.robot_video = id;
+                        }
+                    }
                     if let crate::downloads::JobState::Running(p) = j.state { ui.add(egui::ProgressBar::new(p).desired_width(160.0).desired_height(6.0).fill(accent()).corner_radius(3)); }
                 });
             }
@@ -1637,12 +1650,19 @@ impl App {
 
     /// YouTube demande de « confirmer que tu n'es pas un robot » : comme sur Android, la vérification se fait sans
     /// compte en ouvrant la vidéo refusée dans un navigateur ; yt-dlp reprend ensuite les cookies de ce navigateur.
+    /// Navigateur de la vérification : celui choisi dans l'encadré, sinon celui des réglages, sinon le premier installé.
+    fn robot_browser(&self) -> String {
+        let browsers = cookie_browsers();
+        let ok = |b: &str| !b.is_empty() && browsers.iter().any(|(id, _)| *id == b);
+        if ok(&self.robot_browser) { return self.robot_browser.clone() }
+        let saved = self.core.settings.lock().unwrap().cookies_browser.clone();
+        if ok(&saved) { return saved }
+        browsers.first().map(|(id, _)| id.to_string()).unwrap_or_default()
+    }
+
     fn robot_check(&mut self, ui: &mut Ui, b: &crate::downloads::Blocked) {
         let browsers = cookie_browsers();
-        let mut chosen = self.core.settings.lock().unwrap().cookies_browser.clone();
-        if chosen.is_empty() || !browsers.iter().any(|(id, _)| *id == chosen) {
-            chosen = browsers.first().map(|(id, _)| id.to_string()).unwrap_or_default();
-        }
+        let mut chosen = self.robot_browser();
         theme::group(ui, "YouTube demande une vérification", |g| {
             g.full(|ui| {
                 ui.label(RichText::new(format!("{}  YouTube refuse les téléchargements de cet ordinateur tant qu'on n'a pas « confirmé ne pas être un robot » (depuis {}). Les titres attendent, rien n'est perdu : nouvel essai automatique à {}.",
@@ -1651,11 +1671,21 @@ impl App {
                 ui.add_space(4.0);
                 ui.label(RichText::new("Pas besoin de compte : 1. ouvre la vidéo dans ton navigateur et lance-la quelques secondes (réponds à la vérification si YouTube en montre une) ; 2. touche « C'est fait ». MéloDyx reprend alors les cookies YouTube de ce navigateur, sur cet ordinateur seulement. Si le navigateur aussi demande de se connecter, c'est l'adresse internet de la maison qui est bloquée : sans compte il n'y a rien à valider, il faut attendre (essai automatique toutes les 30 min) ; ou bien connecte-toi à YouTube dans ce navigateur (un compte secondaire suffit), puis « C'est fait » : MéloDyx utilisera cette connexion.").color(theme::weak(ui)));
                 ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let l = ui.label(RichText::new("Vidéo à ouvrir").color(theme::weak(ui)));
+                    ui.add(egui::TextEdit::singleline(&mut self.robot_video).desired_width(360.0)
+                        .hint_text(format!("colle un lien YouTube (⌘V / Ctrl+V), vide = {}", b.video))).labelled_by(l.id);
+                    if !robot_input_ok(&self.robot_video) { ui.label(RichText::new("pas un lien YouTube : c'est la vidéo refusée qui s'ouvrira").size(11.0).color(ui.visuals().warn_fg_color)); }
+                });
+                ui.label(RichText::new(format!("Ou touche {} à côté d'un titre de la liste ci-dessous pour l'ouvrir directement.", ic::GLOBE)).size(11.0).color(theme::weak(ui)));
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     let label = browsers.iter().find(|(id, _)| *id == chosen).map(|(_, n)| *n).unwrap_or("Navigateur");
-                    egui::ComboBox::from_id_salt("robot-navigateur").selected_text(label).width(170.0).show_ui(ui, |ui| {
+                    let r = egui::ComboBox::from_id_salt("robot-navigateur").selected_text(label).width(170.0).show_ui(ui, |ui| {
                         for (id, n) in &browsers { ui.selectable_value(&mut chosen, id.to_string(), *n); }
                     });
+                    r.response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Navigateur"));
+                    self.robot_browser = chosen.clone();
                     if theme::secondary(ui, ic::GLOBE, "Ouvrir la vidéo").clicked() { open_in_browser(&chosen, &robot_url(&self.robot_video, &b.video)) }
                     if theme::tool(ui, "", "Ouvrir YouTube").clicked() { open_in_browser(&chosen, "https://www.youtube.com/") }
                     if theme::primary(ui, ic::CHECK, "C'est fait, reprendre").clicked() {
@@ -1677,11 +1707,6 @@ impl App {
                 } else if cfg!(target_os = "macos") && chosen != "firefox" {
                     ui.label(RichText::new("macOS va demander l'accès au trousseau pour ce navigateur : choisis « Toujours autoriser ».").size(11.0).color(theme::weak(ui)));
                 }
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Vidéo à ouvrir :").color(theme::weak(ui)));
-                    ui.add(egui::TextEdit::singleline(&mut self.robot_video).desired_width(320.0)
-                        .hint_text(format!("lien YouTube ou identifiant (vide = {})", b.video)));
-                });
                 ui.label(RichText::new(format!("Message de YouTube : {}", b.error)).size(11.0).color(theme::weak(ui)));
             });
         });
@@ -2890,15 +2915,27 @@ fn cookie_browsers() -> Vec<(&'static str, &'static str)> {
 fn dirs_home() -> Option<std::path::PathBuf> { std::env::var_os("HOME").map(std::path::PathBuf::from) }
 
 /// Lien de la vidéo choisie : un lien YouTube collé, un identifiant, sinon la vidéo refusée.
-fn robot_url(choice: &str, refused: &str) -> String {
+pub fn robot_url(choice: &str, refused: &str) -> String {
+    let watch = |id: &str| format!("https://www.youtube.com/watch?v={id}");
     let c = choice.trim();
+    if c.is_empty() { return watch(refused) }
     if c.starts_with("http://") || c.starts_with("https://") { return c.to_string() }
-    let id = if c.len() == 11 && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') { c } else { refused };
-    format!("https://www.youtube.com/watch?v={id}")
+    if c.contains("youtube.com") || c.contains("youtu.be") { return format!("https://{c}") }
+    if is_video_id(c) { watch(c) } else { watch(refused) }
 }
+
+/// Lien YouTube ou identifiant de vidéo (11 caractères) : ce que le champ « Vidéo à ouvrir » accepte.
+pub fn robot_input_ok(choice: &str) -> bool {
+    let c = choice.trim();
+    c.is_empty() || c.contains("youtube.com") || c.contains("youtu.be") || is_video_id(c)
+}
+
+fn is_video_id(c: &str) -> bool { c.len() == 11 && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') }
 
 /// Ouvre l'adresse dans ce navigateur (sur Mac), sinon dans le navigateur par défaut.
 fn open_in_browser(browser: &str, url: &str) {
+    // Tests de l'interface : on note l'adresse au lieu d'ouvrir un vrai navigateur
+    if let Ok(f) = std::env::var("MELO_OUVERTURES") { let _ = std::fs::OpenOptions::new().create(true).append(true).open(f).and_then(|mut f| { use std::io::Write; writeln!(f, "{browser} {url}") }); return }
     let app = match browser { "brave" => "Brave Browser", "chrome" => "Google Chrome", "firefox" => "Firefox", "edge" => "Microsoft Edge",
                               "safari" => "Safari", "opera" => "Opera", "vivaldi" => "Vivaldi", "chromium" => "Chromium", _ => "" };
     if cfg!(target_os = "macos") && !app.is_empty() {

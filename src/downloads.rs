@@ -115,7 +115,8 @@ impl Downloads {
                 // Un titre est passé : YouTube a relâché le blocage
                 *self.blocked.lock().unwrap() = None;
             }
-            Err(e) if is_bot_check(&e) => {
+            // Refus « robot », ou cookies du navigateur illisibles (trousseau refusé…) : la file attend
+            Err(e) if is_bot_check(&e) || e.to_lowercase().contains("cookie") => {
                 // Pas un échec du titre : il attend la fin du blocage
                 self.set(id, JobState::Waiting);
                 let mut b = self.blocked.lock().unwrap();
@@ -263,6 +264,54 @@ pub fn is_age_restricted(err: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Refus « robot » : le titre attend (pas d'échec), la file s'arrête, un seul essai à l'heure dite,
+    /// et un titre réussi lève le blocage. Les cookies illisibles bloquent aussi au lieu de tout faire échouer.
+    #[test]
+    fn blocage_robot() {
+        let d = Downloads::new();
+        let song = |id: &str| Song { id: id.into(), title: id.into(), artist: "A".into(), dur: 100, ..Default::default() };
+        let have = std::collections::HashSet::new();
+        assert_eq!(d.enqueue(vec![song("aaaaaaaaaaa"), song("bbbbbbbbbbb"), song("ccccccccccc")], None, &have), 3);
+        let a = d.take_next(2).unwrap();
+        let b = d.take_next(2).unwrap();
+        assert!(d.take_next(2).is_none(), "2 en parallèle au plus");
+        d.finished(&a.id, Err("[youtube] aaaaaaaaaaa: Sign in to confirm you’re not a bot. Use --cookies-from-browser".into()));
+        let bl = d.blocked().expect("bloqué");
+        assert_eq!(bl.video, "aaaaaaaaaaa");
+        assert!(bl.next_try > now_ms() + BLOCK_RETRY_MS - 5_000);
+        d.finished(&b.id, Err("[youtube] bbbbbbbbbbb: Sign in to confirm you're not a bot.".into()));
+        assert_eq!(d.blocked().unwrap().since, bl.since, "même blocage");
+        assert!(d.snapshot().iter().all(|j| j.state == JobState::Waiting), "aucun échec : {:?}", d.snapshot());
+        assert!(d.take_next(6).is_none(), "rien avant l'essai");
+        // Heure de l'essai : un seul titre part
+        d.blocked.lock().unwrap().as_mut().unwrap().next_try = now_ms() - 1;
+        let probe = d.take_next(6).expect("essai");
+        assert!(d.take_next(6).is_none(), "un seul essai");
+        d.finished(&probe.id, Ok(()));
+        assert!(d.blocked().is_none(), "levé après une réussite");
+        assert!(d.take_next(6).is_some() && d.take_next(6).is_some(), "la file repart");
+        // Cookies du navigateur illisibles : la file attend aussi
+        let d = Downloads::new();
+        d.enqueue(vec![song("ddddddddddd")], None, &have);
+        let x = d.take_next(1).unwrap();
+        d.finished(&x.id, Err("could not find brave cookies database in \"/Users/x/Library\"".into()));
+        assert!(d.blocked().is_some() && d.snapshot()[0].state == JobState::Waiting);
+        // Un autre échec reste un échec du titre
+        let d = Downloads::new();
+        d.enqueue(vec![song("eeeeeeeeeee")], None, &have);
+        let x = d.take_next(1).unwrap();
+        d.finished(&x.id, Err("Video unavailable".into()));
+        assert!(d.blocked().is_none() && matches!(d.snapshot()[0].state, JobState::Failed(_)));
+        // « Valider » : unblock relance tout de suite
+        let d = Downloads::new();
+        d.enqueue(vec![song("fffffffffff")], None, &have);
+        let x = d.take_next(1).unwrap();
+        d.finished(&x.id, Err("Sign in to confirm you're not a bot".into()));
+        assert!(d.take_next(1).is_none());
+        d.unblock();
+        assert!(d.take_next(1).is_some());
+    }
 
     /// Les outils de l'appli, installés comme au premier lancement s'ils manquent (vrai installeur).
     fn outils() -> Tools {
