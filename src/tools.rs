@@ -70,7 +70,10 @@ impl Tools {
         if !self.pot_ready() { return vec![] }
         let mut home = std::ffi::OsString::from("youtubepot-bgutilscript:server_home=");
         home.push(self.pot_server().as_os_str());
-        vec!["--plugin-dirs".into(), self.pot_plugins().into_os_string(), "--extractor-args".into(), home]
+        // Clients « web » en plus de ceux par défaut (télé, Vision Pro) : ce sont eux qui présentent la preuve, comme le
+        // navigateur ; quand YouTube refuse l'adresse aux clients par défaut, ils passent encore
+        vec!["--plugin-dirs".into(), self.pot_plugins().into_os_string(), "--extractor-args".into(), home,
+             "--extractor-args".into(), "youtube:player_client=default,web_music,mweb,web_safari".into()]
     }
 
     /// Installe le générateur une fois (version fixée) : greffon dans « greffons », script dans « bgutil-x.y.z »,
