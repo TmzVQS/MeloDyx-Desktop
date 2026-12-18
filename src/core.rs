@@ -243,6 +243,8 @@ impl Core {
         std::thread::spawn(move || loop {
             let r = c.tools.ensure(&|m| { *c.tools_status.lock().unwrap() = m; c.repaint() });
             let ok = r.is_ok();
+            // Vérification anti-robot tout juste installée pendant un blocage : un essai tout de suite
+            if c.tools.pot_ready() && let Some(b) = c.downloads.blocked.lock().unwrap().as_mut() { b.next_try = now_ms() }
             *c.tools_status.lock().unwrap() = match r { Ok(()) => String::new(), Err(e) => format!("Outils de téléchargement : {e}") };
             c.repaint();
             // Nouvel essai dans 5 minutes en cas d'échec (pas de réseau…), sinon vérification de yt-dlp toutes les 6 heures

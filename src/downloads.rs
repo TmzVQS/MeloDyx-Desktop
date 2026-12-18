@@ -143,6 +143,7 @@ impl Downloads {
                 .args(["--no-playlist", "--newline", "--no-mtime", "-f", format.selector(), "-x", "--audio-format", format.ext()])
                 .args(["--ffmpeg-location"]).arg(tools.dir.as_os_str())
                 .args(["--js-runtimes"]).arg(format!("deno:{}", tools.deno().display()))
+                .args(tools.pot_args())
                 .args(["--parse-metadata", "%(track,title)s:%(meta_title)s"])
                 .args(["--parse-metadata", "%(artist,creator,uploader)s:%(meta_artist)s"])
                 .args(["--replace-in-metadata", "meta_artist", "( - Topic|VEVO)$", ""])

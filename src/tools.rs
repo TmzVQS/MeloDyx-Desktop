@@ -39,6 +39,10 @@ fn platform() -> (&'static str, &'static str, &'static str) {
     }
 }
 
+/// Version de bgutil-ytdlp-pot-provider (greffon et script doivent aller ensemble).
+pub const POT_VERSION: &str = "2.0.2";
+const POT_PLUGIN_ZIP: &str = "bgutil-ytdlp-pot-provider.zip";
+
 impl Tools {
     pub fn new(dir: PathBuf) -> Tools {
         let _ = std::fs::create_dir_all(&dir);
@@ -51,6 +55,60 @@ impl Tools {
     pub fn ffmpeg(&self) -> PathBuf { self.dir.join(exe("ffmpeg")) }
     pub fn ffprobe(&self) -> PathBuf { self.dir.join(exe("ffprobe")) }
     pub fn deno(&self) -> PathBuf { self.dir.join(exe("deno")) }
+
+    /// Générateur de « preuve anti-robot » (PO token) pour yt-dlp : le même travail que le navigateur (BotGuard de
+    /// YouTube), fait par Deno. Module bgutil-ytdlp-pot-provider : greffon yt-dlp + script.
+    pub fn pot_server(&self) -> PathBuf { self.dir.join(format!("bgutil-{POT_VERSION}")).join("server") }
+    pub fn pot_plugins(&self) -> PathBuf { self.dir.join("greffons") }
+    fn pot_ready_mark(&self) -> PathBuf { self.dir.join(format!("bgutil-{POT_VERSION}.pret")) }
+    pub fn pot_ready(&self) -> bool {
+        self.pot_ready_mark().exists() && self.pot_plugins().join(POT_PLUGIN_ZIP).exists() && self.pot_server().join("node_modules").is_dir()
+    }
+
+    /// Arguments yt-dlp qui branchent le générateur (rien s'il n'est pas installé : yt-dlp marche comme avant).
+    pub fn pot_args(&self) -> Vec<std::ffi::OsString> {
+        if !self.pot_ready() { return vec![] }
+        let mut home = std::ffi::OsString::from("youtubepot-bgutilscript:server_home=");
+        home.push(self.pot_server().as_os_str());
+        vec!["--plugin-dirs".into(), self.pot_plugins().into_os_string(), "--extractor-args".into(), home]
+    }
+
+    /// Installe le générateur une fois (version fixée) : greffon dans « greffons », script dans « bgutil-x.y.z »,
+    /// puis ses modules par `deno install` (sans scripts d'installation : « canvas » n'est pas utilisé).
+    pub fn ensure_pot(&self, progress: &dyn Fn(String)) -> anyhow::Result<()> {
+        if self.pot_ready() { return Ok(()) }
+        anyhow::ensure!(self.deno().exists(), "Deno manquant");
+        progress("Installation de la vérification anti-robot…".into());
+        let plugins = self.pot_plugins();
+        std::fs::create_dir_all(&plugins)?;
+        let plugin = plugins.join(POT_PLUGIN_ZIP);
+        if !plugin.exists() {
+            download(&format!("https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/download/{POT_VERSION}/{POT_PLUGIN_ZIP}"), &plugin)?;
+        }
+        let root = self.dir.join(format!("bgutil-{POT_VERSION}"));
+        if !self.pot_server().join("src").join("generate_once.ts").exists() {
+            let zip = self.dir.join("bgutil-source.zip");
+            let tmp = self.dir.join("bgutil-extraction");
+            let _ = std::fs::remove_dir_all(&tmp);
+            download(&format!("https://github.com/Brainicism/bgutil-ytdlp-pot-provider/archive/refs/tags/{POT_VERSION}.zip"), &zip)?;
+            let r = unzip_all(&zip, &tmp);
+            let _ = std::fs::remove_file(&zip);
+            r?;
+            // L'archive contient un seul dossier « bgutil-ytdlp-pot-provider-x.y.z »
+            let inner = std::fs::read_dir(&tmp)?.flatten().map(|e| e.path()).find(|p| p.join("server").is_dir())
+                .ok_or_else(|| anyhow::anyhow!("archive bgutil inattendue"))?;
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::rename(&inner, &root)?;
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+        let out = command(self.deno()).arg("install").arg("--frozen").current_dir(self.pot_server())
+            .env("DENO_NO_PROMPT", "1").env("DENO_NO_UPDATE_CHECK", "1").output()?;
+        if !out.status.success() || !self.pot_server().join("node_modules").is_dir() {
+            anyhow::bail!("deno install : {}", String::from_utf8_lossy(&out.stderr).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("échec"));
+        }
+        std::fs::write(self.pot_ready_mark(), b"")?;
+        Ok(())
+    }
 
     pub fn ready(&self) -> bool {
         self.ytdlp().exists() && self.ffmpeg().exists() && self.ffprobe().exists() && self.deno().exists()
@@ -74,6 +132,9 @@ impl Tools {
             unzip_one(&zip, &exe("deno"), &self.deno())?;
             let _ = std::fs::remove_file(zip);
         }
+        // Sans lui, YouTube peut demander « confirme que tu n'es pas un robot » : utile mais pas indispensable,
+        // un échec n'empêche pas les téléchargements (nouvel essai au prochain passage)
+        if let Err(e) = self.ensure_pot(progress) { eprintln!("Vérification anti-robot non installée : {e}") }
         let stamp = self.dir.join("yt-dlp.verifie");
         let fresh = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok()
             .and_then(|t| t.elapsed().ok()).is_some_and(|e| e.as_secs() < 86_400);

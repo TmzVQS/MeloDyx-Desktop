@@ -208,7 +208,8 @@ impl App {
                 let r = if out.exists() { Ok(out) } else if !core.tools.ready() { Err("Outils de téléchargement en cours d'installation…".to_string()) } else {
                     let st = crate::tools::command(core.tools.ytdlp())
                         .arg(format!("https://music.youtube.com/watch?v={id}")).args(["--no-playlist", "-f", "bestaudio[ext=m4a]/bestaudio", "-x", "--audio-format", "m4a"])
-                        .arg("--ffmpeg-location").arg(&core.tools.dir).arg("--js-runtimes").arg(format!("deno:{}", core.tools.deno().display()))
+                        .arg("--ffmpeg-location").arg(&core.tools.dir).arg("--js-runtimes").arg(format!("deno:{}", core.tools.deno().display())).args(core.tools.pot_args())
+                        .args({ let b = core.downloads.cookies_browser.lock().unwrap().clone(); if b.is_empty() { vec![] } else { vec!["--cookies-from-browser".to_string(), b] } })
                         .arg("-o").arg(dir.join(format!("{id}.%(ext)s"))).output();
                     match st {
                         Ok(o) if out.exists() => { let _ = o; Ok(out) }
@@ -1636,7 +1637,7 @@ impl App {
                     if blocked && let Some(id) = j.song.youtube_id() {
                         let id = id.to_string();
                         let r = theme::icon_button(ui, ic::GLOBE, 14.0, accent()).on_hover_text("Ouvrir ce titre dans le navigateur pour la vérification");
-                        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Ouvrir pour la vérification"));
+                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Ouvrir pour la vérification"));
                         if r.clicked() {
                             open_in_browser(&self.robot_browser(), &robot_url(&id, &id));
                             self.robot_video = id;
@@ -1684,7 +1685,7 @@ impl App {
                     let r = egui::ComboBox::from_id_salt("robot-navigateur").selected_text(label).width(170.0).show_ui(ui, |ui| {
                         for (id, n) in &browsers { ui.selectable_value(&mut chosen, id.to_string(), *n); }
                     });
-                    r.response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Navigateur"));
+                    r.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Navigateur"));
                     self.robot_browser = chosen.clone();
                     if theme::secondary(ui, ic::GLOBE, "Ouvrir la vidéo").clicked() { open_in_browser(&chosen, &robot_url(&self.robot_video, &b.video)) }
                     if theme::tool(ui, "", "Ouvrir YouTube").clicked() { open_in_browser(&chosen, "https://www.youtube.com/") }
