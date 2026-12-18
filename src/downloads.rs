@@ -176,11 +176,16 @@ impl Downloads {
             if format == Format::MP3 { cmd.args(["--audio-quality", "0"]); }
             // Vérification faite dans un navigateur : yt-dlp lit ses cookies YouTube (sur cet ordinateur, rien n'est envoyé ailleurs)
             cmd.args(self.cookie_args());
+            // Détail complet du dernier essai (-v), gardé dans journal-yt-dlp.txt pour comprendre un refus
+            cmd.arg("-v");
+            let journal = work_root.join("journal-yt-dlp.txt");
             let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("yt-dlp : {e}"))?;
             let stderr = child.stderr.take();
             let err_thread = std::thread::spawn(move || {
                 let mut last = String::new();
-                if let Some(e) = stderr { for l in lossy_lines(e) { if l.contains("ERROR") { last = l } } }
+                let mut all = String::new();
+                if let Some(e) = stderr { for l in lossy_lines(e) { all.push_str(&l); all.push('\n'); if l.contains("ERROR") { last = l } } }
+                let _ = std::fs::write(&journal, all);
                 last
             });
             let mut out_path: Option<PathBuf> = None;

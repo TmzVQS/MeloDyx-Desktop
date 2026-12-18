@@ -217,8 +217,9 @@ impl App {
                     let st = crate::tools::command(core.tools.ytdlp())
                         .arg(format!("https://music.youtube.com/watch?v={id}")).args(["--no-playlist", "-f", "bestaudio[ext=m4a]/bestaudio", "-x", "--audio-format", "m4a"])
                         .arg("--ffmpeg-location").arg(&core.tools.dir).arg("--js-runtimes").arg(format!("deno:{}", core.tools.deno().display())).args(core.tools.pot_args())
-                        .args(core.downloads.cookie_args())
+                        .args(core.downloads.cookie_args()).arg("-v")
                         .arg("-o").arg(dir.join(format!("{id}.%(ext)s"))).output();
+                    if let Ok(o) = &st { let _ = std::fs::write(core.data_dir.join("telechargements").join("journal-ecoute.txt"), &o.stderr); }
                     match st {
                         Ok(_) if out.exists() => Ok(out.clone()),
                         Ok(o) => Err(String::from_utf8_lossy(&o.stderr).lines().filter(|l| l.contains("ERROR")).last().unwrap_or("Lecture impossible").replace("ERROR: ", "")),
