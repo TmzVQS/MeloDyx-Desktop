@@ -1604,6 +1604,7 @@ impl App {
         theme::page_title(ui, "Téléchargements", &if jobs.is_empty() { String::new() } else { format!("{} en cours ou en attente", jobs.len()) });
         let st = self.core.tools_status.lock().unwrap().clone();
         if !st.is_empty() { ui.label(RichText::new(format!("{}  {st}", ic::INFO)).color(accent())); ui.add_space(6.0); }
+        if let Some(b) = self.core.downloads.blocked() { self.robot_check(ui, &b) }
         // Boutons seulement quand ils servent : rien en attente → pas de « Mettre en pause » ni de « Réessayer »
         let mut paused = *self.core.downloads.paused.lock().unwrap();
         let failed = jobs.iter().any(|j| matches!(j.state, crate::downloads::JobState::Failed(_)));
@@ -1630,6 +1631,53 @@ impl App {
                 });
             }
         });
+    }
+
+    /// YouTube demande de « confirmer que tu n'es pas un robot » : comme sur Android, la vérification se fait sans
+    /// compte en ouvrant la vidéo refusée dans un navigateur ; yt-dlp reprend ensuite les cookies de ce navigateur.
+    fn robot_check(&mut self, ui: &mut Ui, b: &crate::downloads::Blocked) {
+        let browsers = cookie_browsers();
+        let mut chosen = self.core.settings.lock().unwrap().cookies_browser.clone();
+        if chosen.is_empty() || !browsers.iter().any(|(id, _)| *id == chosen) {
+            chosen = browsers.first().map(|(id, _)| id.to_string()).unwrap_or_default();
+        }
+        theme::group(ui, "YouTube demande une vérification", |g| {
+            g.full(|ui| {
+                ui.label(RichText::new(format!("{}  YouTube refuse les téléchargements de cet ordinateur tant qu'on n'a pas « confirmé ne pas être un robot » (depuis {}). Les titres attendent, rien n'est perdu : nouvel essai automatique à {}.",
+                    ic::WARNING, ago(b.since), chrono::DateTime::from_timestamp_millis(b.next_try).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default()))
+                    .color(ui.visuals().warn_fg_color));
+                ui.add_space(4.0);
+                ui.label(RichText::new("Pas besoin de compte : 1. ouvre la vidéo dans ton navigateur et lance-la quelques secondes (réponds à la vérification si YouTube en montre une) ; 2. touche « C'est fait ». MéloDyx reprend alors les cookies YouTube de ce navigateur, sur cet ordinateur seulement. Si YouTube insiste, connecte-toi à YouTube dans ce navigateur : MéloDyx utilisera cette connexion.").color(theme::weak(ui)));
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let label = browsers.iter().find(|(id, _)| *id == chosen).map(|(_, n)| *n).unwrap_or("Navigateur");
+                    egui::ComboBox::from_id_salt("robot-navigateur").selected_text(label).width(170.0).show_ui(ui, |ui| {
+                        for (id, n) in &browsers { ui.selectable_value(&mut chosen, id.to_string(), *n); }
+                    });
+                    if theme::secondary(ui, ic::GLOBE, "Ouvrir la vidéo").clicked() { open_in_browser(&chosen, &format!("https://www.youtube.com/watch?v={}", b.video)) }
+                    if theme::primary(ui, ic::CHECK, "C'est fait, reprendre").clicked() {
+                        self.core.settings.lock().unwrap().cookies_browser = chosen.clone();
+                        self.core.save_settings();
+                        *self.core.downloads.cookies_browser.lock().unwrap() = chosen.clone();
+                        self.core.downloads.unblock();
+                        self.core.say("Téléchargements repris");
+                    }
+                    if theme::tool(ui, ic::ARROWS_CLOCKWISE, "Réessayer sans cookies").clicked() {
+                        self.core.settings.lock().unwrap().cookies_browser.clear();
+                        self.core.save_settings();
+                        self.core.downloads.cookies_browser.lock().unwrap().clear();
+                        self.core.downloads.unblock();
+                    }
+                });
+                if cfg!(target_os = "macos") && chosen == "safari" {
+                    ui.label(RichText::new("Safari : MéloDyx a besoin de l'« Accès complet au disque » (Réglages Système › Confidentialité et sécurité) pour lire ses cookies.").size(11.0).color(theme::weak(ui)));
+                } else if cfg!(target_os = "macos") && chosen != "firefox" {
+                    ui.label(RichText::new("macOS va demander l'accès au trousseau pour ce navigateur : choisis « Toujours autoriser ».").size(11.0).color(theme::weak(ui)));
+                }
+                ui.label(RichText::new(format!("Message de YouTube : {}", b.error)).size(11.0).color(theme::weak(ui)));
+            });
+        });
+        ui.add_space(8.0);
     }
 
     fn page_devices(&mut self, ui: &mut Ui) {
@@ -2579,7 +2627,7 @@ impl App {
                     nav(ui, self, Page::Artists, ic::MICROPHONE_STAGE, "Artistes", None);
                     nav(ui, self, Page::Albums, ic::VINYL_RECORD, "Albums", None);
                     nav(ui, self, Page::Songs, ic::MUSIC_NOTE, "Morceaux", None);
-                    nav(ui, self, Page::Downloads, ic::DOWNLOAD_SIMPLE, "Téléchargements", (n_dl > 0).then(|| n_dl.to_string()));
+                    nav(ui, self, Page::Downloads, ic::DOWNLOAD_SIMPLE, "Téléchargements", if self.core.downloads.blocked().is_some() { Some("!".into()) } else { (n_dl > 0).then(|| n_dl.to_string()) });
                     theme::sidebar_header(ui, "Playlists");
                     nav(ui, self, Page::Playlists, ic::DOTS_NINE, "Toutes les playlists", None);
                     for (id, name, smart, fav, first) in lists.iter() {
@@ -2810,6 +2858,40 @@ fn plural(n: usize, word: &str) -> String {
 fn ago(ms: i64) -> String {
     let s = (now_ms() - ms) / 1000;
     if s < 90 { "à l'instant".into() } else if s < 3600 { format!("il y a {} min", s / 60) } else if s < 86_400 { format!("il y a {} h", s / 3600) } else { format!("il y a {} j", s / 86_400) }
+}
+
+/// Navigateurs dont yt-dlp sait lire les cookies (identifiant yt-dlp, nom), ceux installés d'abord sur Mac.
+fn cookie_browsers() -> Vec<(&'static str, &'static str)> {
+    let all = [("brave", "Brave", "Brave Browser"), ("chrome", "Chrome", "Google Chrome"), ("firefox", "Firefox", "Firefox"),
+               ("edge", "Edge", "Microsoft Edge"), ("safari", "Safari", "Safari"), ("opera", "Opera", "Opera"),
+               ("vivaldi", "Vivaldi", "Vivaldi"), ("chromium", "Chromium", "Chromium")];
+    if cfg!(target_os = "macos") {
+        let installed = |app: &str| ["/Applications", "/System/Applications", "/System/Cryptexes/App/System/Applications"].iter()
+            .any(|d| std::path::Path::new(d).join(format!("{app}.app")).exists())
+            || dirs_home().map(|h| h.join("Applications").join(format!("{app}.app")).exists()).unwrap_or(false);
+        let mut v: Vec<_> = all.iter().filter(|(_, _, app)| installed(app)).map(|(id, n, _)| (*id, *n)).collect();
+        if !v.iter().any(|(id, _)| *id == "safari") { v.push(("safari", "Safari")) }
+        v
+    } else if cfg!(windows) {
+        all.iter().filter(|(id, _, _)| *id != "safari").map(|(id, n, _)| (*id, *n)).collect()
+    } else {
+        all.iter().filter(|(id, _, _)| !["safari", "edge"].contains(id)).map(|(id, n, _)| (*id, *n)).collect()
+    }
+}
+
+fn dirs_home() -> Option<std::path::PathBuf> { std::env::var_os("HOME").map(std::path::PathBuf::from) }
+
+/// Ouvre l'adresse dans ce navigateur (sur Mac), sinon dans le navigateur par défaut.
+fn open_in_browser(browser: &str, url: &str) {
+    let app = match browser { "brave" => "Brave Browser", "chrome" => "Google Chrome", "firefox" => "Firefox", "edge" => "Microsoft Edge",
+                              "safari" => "Safari", "opera" => "Opera", "vivaldi" => "Vivaldi", "chromium" => "Chromium", _ => "" };
+    if cfg!(target_os = "macos") && !app.is_empty() {
+        let _ = std::process::Command::new("open").args(["-a", app, url]).spawn();
+    } else if cfg!(windows) {
+        let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    } else {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
 }
 
 /// Montre le fichier dans le Finder, l'Explorateur ou le gestionnaire de fichiers.

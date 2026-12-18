@@ -35,11 +35,32 @@ pub struct Downloads {
     pub running: Mutex<usize>,
     pub paused: Mutex<bool>,
     pub status: Mutex<String>,
+    /// YouTube demande de « confirmer que tu n'es pas un robot » : la file s'arrête au lieu de tout faire échouer.
+    pub blocked: Mutex<Option<Blocked>>,
+    /// Navigateur dont yt-dlp reprend les cookies YouTube (après la vérification faite dedans), vide = aucun.
+    pub cookies_browser: Mutex<String>,
 }
+
+/// Blocage « robot » de YouTube.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Blocked {
+    /// Depuis quand (ms).
+    pub since: i64,
+    /// Prochain essai automatique (un seul titre) : souvent YouTube relâche l'adresse au bout d'un moment.
+    pub next_try: i64,
+    /// Vidéo refusée, ouverte dans le navigateur pour la vérification.
+    pub video: String,
+    /// Message de yt-dlp.
+    pub error: String,
+}
+
+/// Délai entre deux essais automatiques pendant un blocage.
+pub const BLOCK_RETRY_MS: i64 = 30 * 60_000;
 
 impl Downloads {
     pub fn new() -> Arc<Downloads> {
-        Arc::new(Downloads { jobs: Mutex::new(VecDeque::new()), running: Mutex::new(0), paused: Mutex::new(false), status: Mutex::new(String::new()) })
+        Arc::new(Downloads { jobs: Mutex::new(VecDeque::new()), running: Mutex::new(0), paused: Mutex::new(false), status: Mutex::new(String::new()),
+                         blocked: Mutex::new(None), cookies_browser: Mutex::new(String::new()) })
     }
 
     pub fn enqueue(&self, songs: Vec<Song>, playlist: Option<String>, have: &std::collections::HashSet<String>) -> usize {
@@ -57,6 +78,9 @@ impl Downloads {
     pub fn snapshot(&self) -> Vec<Job> { self.jobs.lock().unwrap().iter().cloned().collect() }
     pub fn cancel(&self, id: &str) { self.jobs.lock().unwrap().retain(|j| j.song.id != id || matches!(j.state, JobState::Running(_) | JobState::Finishing)) }
     pub fn retry_failed(&self) { for j in self.jobs.lock().unwrap().iter_mut() { if matches!(j.state, JobState::Failed(_)) { j.state = JobState::Waiting } } }
+    /// La vérification est faite (ou l'utilisateur veut réessayer tout de suite) : la file repart.
+    pub fn unblock(&self) { *self.blocked.lock().unwrap() = None }
+    pub fn blocked(&self) -> Option<Blocked> { self.blocked.lock().unwrap().clone() }
     pub fn clear(&self) { self.jobs.lock().unwrap().retain(|j| matches!(j.state, JobState::Running(_) | JobState::Finishing)) }
 
     fn set(&self, id: &str, st: JobState) {
@@ -68,6 +92,14 @@ impl Downloads {
         if *self.paused.lock().unwrap() { return None }
         let mut r = self.running.lock().unwrap();
         if *r >= parallel { return None }
+        // Bloqué par YouTube : rien jusqu'au prochain essai, qui ne prend qu'un titre
+        {
+            let mut b = self.blocked.lock().unwrap();
+            if let Some(b) = b.as_mut() {
+                if now_ms() < b.next_try || *r > 0 { return None }
+                b.next_try = now_ms() + BLOCK_RETRY_MS;
+            }
+        }
         let mut q = self.jobs.lock().unwrap();
         let j = q.iter_mut().find(|j| j.state == JobState::Waiting)?;
         j.state = JobState::Running(0.0);
@@ -78,7 +110,20 @@ impl Downloads {
     pub fn finished(&self, id: &str, result: Result<(), String>) {
         *self.running.lock().unwrap() -= 1;
         match result {
-            Ok(()) => self.jobs.lock().unwrap().retain(|j| j.song.id != id),
+            Ok(()) => {
+                self.jobs.lock().unwrap().retain(|j| j.song.id != id);
+                // Un titre est passé : YouTube a relâché le blocage
+                *self.blocked.lock().unwrap() = None;
+            }
+            Err(e) if is_bot_check(&e) => {
+                // Pas un échec du titre : il attend la fin du blocage
+                self.set(id, JobState::Waiting);
+                let mut b = self.blocked.lock().unwrap();
+                match b.as_mut() {
+                    Some(b) => { b.error = e; b.video = id.to_string() }
+                    None => *b = Some(Blocked { since: now_ms(), next_try: now_ms() + BLOCK_RETRY_MS, video: id.to_string(), error: e }),
+                }
+            }
             Err(e) => self.set(id, JobState::Failed(e)),
         }
     }
@@ -107,6 +152,9 @@ impl Downloads {
                 .args(["--print", "after_move:MELODYX:%(filepath)s|%(release_year|)s|%(album|)s"])
                 .arg("-o").arg(work.join("audio.%(ext)s"));
             if format == Format::MP3 { cmd.args(["--audio-quality", "0"]); }
+            // Vérification faite dans un navigateur : yt-dlp lit ses cookies YouTube (sur cet ordinateur, rien n'est envoyé ailleurs)
+            let browser = self.cookies_browser.lock().unwrap().clone();
+            if !browser.is_empty() { cmd.arg("--cookies-from-browser").arg(&browser); }
             let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("yt-dlp : {e}"))?;
             let stderr = child.stderr.take();
             let err_thread = std::thread::spawn(move || {
@@ -198,6 +246,13 @@ pub fn looks_outdated(err: &str) -> bool {
     let e = err.to_lowercase();
     ["requested format is not available", "signature", "sig function", "n challenge", "nsig", "unable to extract",
      "older than 90 days", "http error 403", "please report this issue"].iter().any(|p| e.contains(p))
+}
+
+/// « Sign in to confirm you're not a bot » : YouTube soupçonne l'adresse de l'ordinateur (trop de téléchargements),
+/// pas le titre. Rien à voir avec la limite d'âge (« confirm your age »).
+pub fn is_bot_check(err: &str) -> bool {
+    let e = err.to_lowercase().replace(['’', '\u{92}'], "'");
+    e.contains("not a bot") || (e.contains("sign in to confirm") && !e.contains("your age"))
 }
 
 pub fn is_age_restricted(err: &str) -> bool {
@@ -296,6 +351,8 @@ mod tests {
     fn limite_d_age() {
         assert!(is_age_restricted("ERROR: [youtube] x: Sign in to confirm your age. This video may be inappropriate for some users."));
         assert!(!is_age_restricted("ERROR: [youtube] x: Sign in to confirm you're not a bot"));
+        assert!(is_bot_check("[youtube] -6BZCMCpQY0: Sign in to confirm you’re not a bot. This helps protect our community."));
+        assert!(!is_bot_check("[youtube] x: Sign in to confirm your age. This video may be inappropriate for some users."));
         let tools = outils();
         let tmp = std::env::temp_dir().join("melodyx-test-age");
         let _ = std::fs::remove_dir_all(&tmp);

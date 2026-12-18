@@ -66,6 +66,8 @@ pub struct Settings {
     pub media_keys: bool,
     /// Le morceau en cours apparaît dans le titre de la fenêtre.
     pub title_now_playing: bool,
+    /// Navigateur où YouTube a été vérifié : yt-dlp y lit les cookies YouTube (« brave », « chrome », « firefox », « safari »…).
+    pub cookies_browser: String,
 }
 
 impl Default for Settings {
@@ -76,7 +78,7 @@ impl Default for Settings {
             bass: 0.0, speed: 1.0, theme: "system".into(), sync_enabled: true, source: "both".into(), scope: "all".into(), port: 47410,
             peers: vec![], auto_backup: true, last_backup: 0, domotech: true, start_tab: "songs".into(), pins: vec![],
             volume: 0.8, muted: false, output: String::new(), preamp: 0.0, balance: 0.0, mono: false, seek_step: 10, play_on_start: false,
-            accent: "rouge".into(), zoom: 1.0, media_keys: true, title_now_playing: true,
+            accent: "rouge".into(), zoom: 1.0, media_keys: true, title_now_playing: true, cookies_browser: String::new(),
         }
     }
 }
@@ -195,6 +197,23 @@ impl Core {
         cache.1.clone()
     }
 
+    /// Problème de téléchargement que les téléphones jumelés affichent en notification (GET /v1/alertes).
+    pub fn alert(&self) -> serde_json::Value {
+        let waiting = self.downloads.snapshot().len();
+        let name = self.settings.lock().unwrap().device_name.clone();
+        if let Some(b) = self.downloads.blocked() {
+            return serde_json::json!({
+                "code": "robot", "depuis": b.since, "enFile": waiting,
+                "message": format!("YouTube bloque les téléchargements de {name} (« confirmer que tu n'es pas un robot »). {waiting} titre(s) en attente : ouvre MéloDyx sur l'ordinateur, page Téléchargements, et touche « Valider ». Nouvel essai automatique toutes les 30 min."),
+            })
+        }
+        let tools = self.tools_status.lock().unwrap().clone();
+        if tools.starts_with("Outils de téléchargement :") {
+            return serde_json::json!({ "code": "outils", "depuis": 0, "enFile": waiting, "message": format!("{name} ne peut pas télécharger. {tools}") })
+        }
+        serde_json::json!({})
+    }
+
     pub fn say(&self, text: impl Into<String>) {
         *self.toast.lock().unwrap() = Some((text.into(), std::time::Instant::now()));
         self.repaint();
@@ -237,6 +256,7 @@ impl Core {
             std::thread::sleep(Duration::from_secs(60));
         });
         // Téléchargements
+        *self.downloads.cookies_browser.lock().unwrap() = self.settings.lock().unwrap().cookies_browser.clone();
         let c = self.clone();
         std::thread::spawn(move || loop {
             let parallel = c.settings.lock().unwrap().parallel.clamp(1, 6);
@@ -623,6 +643,7 @@ impl SyncHost for HostRef {
         self.0.enqueue(songs);
     }
     fn log(&self, line: String) { self.0.note(line) }
+    fn alert(&self) -> serde_json::Value { self.0.alert() }
     fn port(&self) -> u16 { *self.0.port.lock().unwrap() }
     fn seen(&self, id: &str, ip: Option<String>, port: Option<u16>) {
         let changed = {

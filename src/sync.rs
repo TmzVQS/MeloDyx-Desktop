@@ -179,6 +179,8 @@ pub trait SyncHost: Send + Sync + 'static {
     fn seen(&self, _id: &str, _ip: Option<String>, _port: Option<u16>) {}
     /// Port de mon serveur, annoncé dans chaque requête (X-Melo-Port) pour que l'autre puisse me rappeler.
     fn port(&self) -> u16 { 0 }
+    /// Problème à signaler aux téléphones (ils le notifient) : {"code", "message", "depuis"}, ou {} si tout va bien.
+    fn alert(&self) -> serde_json::Value { serde_json::json!({}) }
 }
 
 // ───────────────────────────── Serveur ─────────────────────────────
@@ -320,6 +322,9 @@ fn handle(host: &dyn SyncHost, mut req: tiny_http::Request) {
             let n = if send_to { songs.len() } else { 0 };
             if send_to { host.fetch_for_peer(songs) }
             reply(req, 200, sealed(&serde_json::to_vec(&serde_json::json!({"enFile": n})).unwrap()), "application/x-melodyx")
+        }
+        ("GET", "/v1/alertes") => {
+            reply(req, 200, sealed(&serde_json::to_vec(&host.alert()).unwrap()), "application/x-melodyx")
         }
         ("GET", p) if p.starts_with("/v1/morceaux/") => {
             let id = &p["/v1/morceaux/".len()..];
