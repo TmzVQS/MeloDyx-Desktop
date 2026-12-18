@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Lecture des fichiers de l'ordinateur (cargo test --test lecture_locale -- --ignored) : un Opus et un M4A doivent
 //! se lancer, même quand YouTube bloque les téléchargements (rien ne doit rester sur « Chargement… »).
 use egui_kittest::Harness;
