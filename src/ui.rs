@@ -198,23 +198,43 @@ impl App {
         let local = { let lib = self.core.lib.lock().unwrap(); lib.find_song(song).map(|t| lib.path_of(t)) };
         if let Some(p) = local && p.exists() { return Some(Ok(p)) }
         let Some(id) = song.youtube_id().map(String::from) else { return Some(Err("Fichier introuvable".into())) };
-        if let Some(r) = self.cache.lock().unwrap().streams.get(&id) { return Some(r.clone()) }
+        {
+            let mut c = self.cache.lock().unwrap();
+            match c.streams.get(&id) {
+                Some(Ok(p)) => return Some(Ok(p.clone())),
+                // Échec : montré une fois, puis oublié pour que le prochain essai relance vraiment
+                Some(Err(_)) => { let r = c.streams.remove(&id); self.loading.remove(&format!("stream:{id}")); return r }
+                None => {}
+            }
+        }
         if self.loading.insert(format!("stream:{id}")) {
             let (cache, core) = (self.cache.clone(), self.core.clone());
             std::thread::spawn(move || {
                 let dir = core.data_dir.join("ecoute");
                 let _ = std::fs::create_dir_all(&dir);
                 let out = dir.join(format!("{id}.m4a"));
-                let r = if out.exists() { Ok(out) } else if !core.tools.ready() { Err("Outils de téléchargement en cours d'installation…".to_string()) } else {
+                let fetch = || -> Result<PathBuf, String> {
                     let st = crate::tools::command(core.tools.ytdlp())
                         .arg(format!("https://music.youtube.com/watch?v={id}")).args(["--no-playlist", "-f", "bestaudio[ext=m4a]/bestaudio", "-x", "--audio-format", "m4a"])
                         .arg("--ffmpeg-location").arg(&core.tools.dir).arg("--js-runtimes").arg(format!("deno:{}", core.tools.deno().display())).args(core.tools.pot_args())
-                        .args({ let b = core.downloads.cookies_browser.lock().unwrap().clone(); if b.is_empty() { vec![] } else { vec!["--cookies-from-browser".to_string(), b] } })
+                        .args(core.downloads.cookie_args())
                         .arg("-o").arg(dir.join(format!("{id}.%(ext)s"))).output();
                     match st {
-                        Ok(o) if out.exists() => { let _ = o; Ok(out) }
+                        Ok(_) if out.exists() => Ok(out.clone()),
                         Ok(o) => Err(String::from_utf8_lossy(&o.stderr).lines().filter(|l| l.contains("ERROR")).last().unwrap_or("Lecture impossible").replace("ERROR: ", "")),
                         Err(e) => Err(e.to_string()),
+                    }
+                };
+                let r = if out.exists() { Ok(out.clone()) } else if !core.tools.ready() { Err("Outils de téléchargement en cours d'installation…".to_string()) } else {
+                    match fetch() {
+                        // Cookies du navigateur illisibles : abandonnés (réglage compris), nouvel essai sans eux
+                        Err(e) if crate::downloads::is_cookie_error(&e) => {
+                            core.downloads.drop_cookies(e);
+                            core.settings.lock().unwrap().cookies_browser.clear();
+                            core.save_settings();
+                            fetch()
+                        }
+                        r => r,
                     }
                 };
                 cache.lock().unwrap().streams.insert(id, r);

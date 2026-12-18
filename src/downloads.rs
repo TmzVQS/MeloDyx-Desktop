@@ -80,6 +80,18 @@ impl Downloads {
     pub fn snapshot(&self) -> Vec<Job> { self.jobs.lock().unwrap().iter().cloned().collect() }
     pub fn cancel(&self, id: &str) { self.jobs.lock().unwrap().retain(|j| j.song.id != id || matches!(j.state, JobState::Running(_) | JobState::Finishing)) }
     pub fn retry_failed(&self) { for j in self.jobs.lock().unwrap().iter_mut() { if matches!(j.state, JobState::Failed(_)) { j.state = JobState::Waiting } } }
+    /// Les cookies du navigateur ne sont plus utilisés (illisibles) ; le message reste affiché.
+    pub fn drop_cookies(&self, err: String) {
+        self.cookies_browser.lock().unwrap().clear();
+        *self.cookie_error.lock().unwrap() = Some(err);
+    }
+
+    /// Arguments yt-dlp des cookies du navigateur (aucun s'il n'y en a pas).
+    pub fn cookie_args(&self) -> Vec<String> {
+        let b = self.cookies_browser.lock().unwrap().clone();
+        if b.is_empty() { vec![] } else { vec!["--cookies-from-browser".into(), b] }
+    }
+
     /// La vérification est faite (ou l'utilisateur veut réessayer tout de suite) : la file repart.
     pub fn unblock(&self) { *self.blocked.lock().unwrap() = None }
     pub fn blocked(&self) -> Option<Blocked> { self.blocked.lock().unwrap().clone() }
@@ -163,8 +175,7 @@ impl Downloads {
                 .arg("-o").arg(work.join("audio.%(ext)s"));
             if format == Format::MP3 { cmd.args(["--audio-quality", "0"]); }
             // Vérification faite dans un navigateur : yt-dlp lit ses cookies YouTube (sur cet ordinateur, rien n'est envoyé ailleurs)
-            let browser = self.cookies_browser.lock().unwrap().clone();
-            if !browser.is_empty() { cmd.arg("--cookies-from-browser").arg(&browser); }
+            cmd.args(self.cookie_args());
             let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("yt-dlp : {e}"))?;
             let stderr = child.stderr.take();
             let err_thread = std::thread::spawn(move || {
@@ -201,6 +212,11 @@ impl Downloads {
         // enregistrée sous l'identifiant demandé pour que les playlists la retrouvent.
         // Erreur typique d'un yt-dlp dépassé (YouTube a changé) : mise à jour immédiate, puis un nouvel essai
         let first = match attempt(&id) {
+            // Cookies du navigateur illisibles : abandonnés, nouvel essai tout de suite sans eux
+            Err(e) if is_cookie_error(&e) => { self.drop_cookies(e); attempt(&id) }
+            r => r,
+        };
+        let first = match first {
             Err(e) if looks_outdated(&e) && tools.refresh_ytdlp() => attempt(&id),
             r => r,
         };
