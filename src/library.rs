@@ -118,10 +118,11 @@ impl Library {
     pub fn missing(&self, songs: &[Song]) -> Vec<Song> {
         let idx = crate::sync::SongIndex::new(self.tracks.iter().map(|t| (t.title.as_str(), t.artist.as_str(), t.duration_sec)));
         let have = self.ids();
+        let dead = self.deleted_index();
         // Un titre supprimé ces derniers jours n'est pas retéléchargé automatiquement, sauf si on l'a remis
         // soi-même dans une playlist depuis
         songs.iter().filter(|s| !have.contains(&s.id) && !idx.has(&s.title, &s.artist, s.dur)
-            && (!self.was_deleted(&s.id, &s.title, &s.artist, s.dur, 0) || self.readded(&s.id))).cloned().collect()
+            && (!dead.covers(&s.id, &s.title, &s.artist, s.dur, 0) || self.readded(&s.id))).cloned().collect()
     }
     /// Demande explicite (un téléphone qui veut ces titres) : seulement ceux qui ne sont pas déjà là.
     pub fn missing_any(&self, songs: &[Song]) -> Vec<Song> {
@@ -200,6 +201,9 @@ impl Library {
     pub fn was_deleted(&self, id: &str, title: &str, artist: &str, dur: i64, added: Millis) -> bool {
         self.deleted.iter().any(|d| d.covers(id, title, artist, dur, added))
     }
+
+    /// Pour vérifier beaucoup de morceaux d'un coup (même réponse que `was_deleted`).
+    pub fn deleted_index(&self) -> DeletedIndex { DeletedIndex::new(&self.deleted) }
 
     fn remove_files(&mut self, ids: &HashSet<String>) {
         for t in self.tracks.iter().filter(|t| ids.contains(&t.id)) { let _ = std::fs::remove_file(self.music_dir.join(&t.file_name)); }
@@ -601,8 +605,9 @@ impl Library {
         // Morceaux supprimés sur un autre appareil : supprimés ici aussi (s'ils étaient là avant)
         self.deleted = merge_deleted(&self.deleted, &m.deleted_tracks, now_ms());
         write_json(&self.data_dir.join("morceaux-supprimes.json"), &self.deleted);
+        let dead = self.deleted_index();
         let gone: HashSet<String> = self.tracks.iter()
-            .filter(|t| self.deleted.iter().any(|d| d.covers(&t.id, &t.title, &t.artist, t.duration_sec, t.added_at)))
+            .filter(|t| dead.covers(&t.id, &t.title, &t.artist, t.duration_sec, t.added_at))
             .map(|t| t.id.clone()).collect();
         if !gone.is_empty() { self.remove_files(&gone) }
         self.drop_deleted_from_playlists();

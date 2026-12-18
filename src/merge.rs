@@ -253,6 +253,30 @@ mod tests {
     }
 
     #[test]
+    fn deleted_index_same_answers() {
+        // Une vraie bibliothèque copiée du téléphone si MELO_DATA est donné, sinon des titres fabriqués
+        let lib: Vec<(String, String, String, i64, Millis)> = std::env::var("MELO_DATA").ok()
+            .and_then(|d| std::fs::read_to_string(format!("{d}/library.json")).ok())
+            .and_then(|t| serde_json::from_str::<Vec<serde_json::Value>>(&t).ok())
+            .map(|v| v.iter().map(|x| (x["id"].as_str().unwrap_or("").to_string(), x["title"].as_str().unwrap_or("").to_string(),
+                                       x["artist"].as_str().unwrap_or("").to_string(), x["durationSec"].as_i64().unwrap_or(0), x["addedAt"].as_i64().unwrap_or(0))).collect())
+            .unwrap_or_else(|| (0..2500).map(|i| (format!("id{i}"), format!("Titre {} (Live)", i % 900), format!("Artiste {}", i % 300), 120 + (i % 7) as i64, 1000 + i as i64)).collect());
+        let dead: Vec<DeletedTrack> = std::env::var("MELO_DATA").ok()
+            .and_then(|d| std::fs::read_to_string(format!("{d}/morceaux-supprimes.json")).ok())
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_else(|| (0..80).map(|i| DeletedTrack { id: format!("id{}", i * 7), title: if i % 5 == 0 { String::new() } else { format!("titre {}", i * 11 % 900) },
+                                                               artist: format!("ARTISTE {}", i * 11 % 300), dur: 121 + (i % 3) as i64, at: 1500 + i as i64 * 10 }).collect());
+        let t0 = std::time::Instant::now();
+        let slow: Vec<bool> = lib.iter().flat_map(|(id, t, a, d, added)| [*added, 0].map(|ad| dead.iter().any(|x| x.covers(id, t, a, *d, ad)))).collect();
+        let t1 = std::time::Instant::now();
+        let idx = DeletedIndex::new(&dead);
+        let fast: Vec<bool> = lib.iter().flat_map(|(id, t, a, d, added)| [*added, 0].map(|ad| idx.covers(id, t, a, *d, ad))).collect();
+        println!("PERF {} morceaux × {} supprimés : avant {:?}, index {:?}", lib.len(), dead.len(), t1 - t0, t1.elapsed());
+        assert_eq!(slow, fast);
+        assert!(slow.iter().any(|&b| b));
+    }
+
+    #[test]
     fn deleted_tracks() {
         let now = now_ms();
         let d = |id: &str, at| DeletedTrack { id: id.into(), title: "Sh-Boom".into(), artist: "The Chords".into(), dur: 147, at };

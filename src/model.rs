@@ -510,6 +510,36 @@ impl DeletedTrack {
     }
 }
 
+/// Les suppressions rangées pour une recherche immédiate : même réponse que `iter().any(|d| d.covers(…))`, sans
+/// comparer chaque morceau à chaque suppression (des milliers de morceaux reçus d'un téléphone × 80 suppressions,
+/// bibliothèque verrouillée pendant ce temps).
+pub struct DeletedIndex {
+    by_id: std::collections::HashMap<String, Millis>,
+    by_key: std::collections::HashMap<String, Vec<(Millis, i64)>>,
+}
+
+impl DeletedIndex {
+    pub fn new(list: &[DeletedTrack]) -> Self {
+        let mut by_id: std::collections::HashMap<String, Millis> = std::collections::HashMap::new();
+        let mut by_key: std::collections::HashMap<String, Vec<(Millis, i64)>> = std::collections::HashMap::new();
+        for d in list {
+            let at = by_id.entry(d.id.clone()).or_insert(Millis::MIN);
+            *at = (*at).max(d.at);
+            if !d.title.is_empty() { by_key.entry(Self::key(&d.title, &d.artist)).or_default().push((d.at, d.dur)) }
+        }
+        DeletedIndex { by_id, by_key }
+    }
+
+    fn key(title: &str, artist: &str) -> String { format!("{}\u{1}{}", norm(title), norm(artist)) }
+
+    pub fn covers(&self, id: &str, title: &str, artist: &str, dur: i64, added: Millis) -> bool {
+        if self.by_id.get(id).is_some_and(|&at| added < at) { return true }
+        if self.by_key.is_empty() { return false }
+        self.by_key.get(&Self::key(title, artist))
+            .is_some_and(|v| v.iter().any(|&(at, d)| added < at && (dur == 0 || d == 0 || (dur - d).abs() <= 3)))
+    }
+}
+
 /// Réunit deux listes de suppressions (la plus récente par morceau) et oublie les trop vieilles.
 pub fn merge_deleted(a: &[DeletedTrack], b: &[DeletedTrack], now: Millis) -> Vec<DeletedTrack> {
     let limit = now - DELETED_DAYS * 86_400_000;

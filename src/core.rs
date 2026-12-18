@@ -578,7 +578,8 @@ impl SyncHost for HostRef {
         let lib = self.0.lib.lock().unwrap();
         let songs = sync::SongIndex::new(lib.tracks.iter().map(|t| (t.title.as_str(), t.artist.as_str(), t.duration_sec)));
         // Pas ce qu'on a supprimé (ici ou ailleurs) depuis que l'autre appareil l'a
-        let theirs: Vec<TrackInfo> = theirs.iter().filter(|t| !lib.was_deleted(&t.id, &t.title, &t.artist, t.dur, t.added)).cloned().collect();
+        let dead = lib.deleted_index();
+        let theirs: Vec<TrackInfo> = theirs.iter().filter(|t| !dead.covers(&t.id, &t.title, &t.artist, t.dur, t.added)).cloned().collect();
         sync::wanted(&scope, &lib.ids(), &songs, &theirs, &lib.playlists, |_| true)
     }
     fn receive(&self, info: &TrackInfo, file: &std::path::Path) -> bool {
