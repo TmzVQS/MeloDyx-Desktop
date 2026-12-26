@@ -200,7 +200,15 @@ impl Core {
     }
 
     /// Problème de téléchargement que les téléphones jumelés affichent en notification (GET /v1/alertes).
+    /// Le problème général, et les titres que cet ordinateur n'arrive pas à télécharger (« echecs »).
     pub fn alert(&self) -> serde_json::Value {
+        let mut a = self.problem();
+        let echecs: Vec<_> = self.downloads.failed().into_iter().map(|(id, raison)| serde_json::json!({ "id": id, "raison": raison })).collect();
+        if !echecs.is_empty() { a["echecs"] = echecs.into() }
+        a
+    }
+
+    fn problem(&self) -> serde_json::Value {
         let waiting = self.downloads.snapshot().len();
         let name = self.settings.lock().unwrap().device_name.clone();
         if let Some(b) = self.downloads.blocked() {
@@ -278,6 +286,7 @@ impl Core {
                             if demandes().lock().unwrap().remove(&song.id) { c2.sync_soon() }
                         }
                         Err(e) => {
+                            c2.note(format!("Échec « {} » ({}) : {e}", song.title, song.id));
                             c2.downloads.finished(&song.id, Err(e));
                             // Cookies illisibles : plus utilisés, même après un redémarrage
                             if c2.downloads.cookie_error.lock().unwrap().is_some() && c2.downloads.cookies_browser.lock().unwrap().is_empty()
@@ -654,6 +663,7 @@ impl SyncHost for HostRef {
         // Déjà tous ici : à envoyer tout de suite
         if songs.len() < total { self.0.sync_soon() }
         demandes().lock().unwrap().extend(songs.iter().map(|s| s.id.clone()));
+        self.0.downloads.retry_requested(&songs.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), now_ms());
         self.0.enqueue(songs);
     }
     fn log(&self, line: String) { self.0.note(line) }

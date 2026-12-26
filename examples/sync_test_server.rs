@@ -7,6 +7,8 @@ use melodyx::model::*;
 use melodyx::sync::*;
 use std::sync::{Arc, Mutex};
 
+static ECHEC: Mutex<Option<String>> = Mutex::new(None);
+
 struct Host { key: Vec<u8>, peers: Mutex<Vec<Peer>>, data: Mutex<Backup>, dir: std::path::PathBuf, tracks: Mutex<Vec<TrackInfo>> }
 
 impl SyncHost for Host {
@@ -31,7 +33,11 @@ impl SyncHost for Host {
         self.tracks.lock().unwrap().push(info.clone());
         true
     }
-    fn fetch_for_peer(&self, songs: Vec<Song>) { println!("DEMANDÉ {} titres", songs.len()) }
+    fn fetch_for_peer(&self, songs: Vec<Song>) { println!("DEMANDÉ {} titres", songs.len()); *ECHEC.lock().unwrap() = songs.first().map(|s| s.id.clone()) }
+    /// Le premier titre demandé échoue toujours.
+    fn alert(&self) -> serde_json::Value {
+        ECHEC.lock().unwrap().as_ref().map(|id| serde_json::json!({"echecs": [{"id": id, "raison": "vidéo indisponible"}]})).unwrap_or(serde_json::json!({}))
+    }
     fn log(&self, l: String) { println!("JOURNAL {l}") }
 }
 

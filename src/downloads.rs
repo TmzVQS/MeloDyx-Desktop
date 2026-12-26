@@ -41,6 +41,8 @@ pub struct Downloads {
     pub cookies_browser: Mutex<String>,
     /// Les cookies du navigateur n'ont pas pu être lus (message de yt-dlp) : ils ne sont plus utilisés.
     pub cookie_error: Mutex<Option<String>>,
+    /// Essais ratés de chaque titre : (nombre, date du dernier).
+    pub failures: Mutex<std::collections::HashMap<String, (u32, i64)>>,
 }
 
 /// Blocage « robot » de YouTube.
@@ -62,7 +64,8 @@ pub const BLOCK_RETRY_MS: i64 = 30 * 60_000;
 impl Downloads {
     pub fn new() -> Arc<Downloads> {
         Arc::new(Downloads { jobs: Mutex::new(VecDeque::new()), running: Mutex::new(0), paused: Mutex::new(false), status: Mutex::new(String::new()),
-                         blocked: Mutex::new(None), cookies_browser: Mutex::new(String::new()), cookie_error: Mutex::new(None) })
+                         blocked: Mutex::new(None), cookies_browser: Mutex::new(String::new()), cookie_error: Mutex::new(None),
+                         failures: Mutex::new(Default::default()) })
     }
 
     pub fn enqueue(&self, songs: Vec<Song>, playlist: Option<String>, have: &std::collections::HashSet<String>) -> usize {
@@ -74,6 +77,25 @@ impl Downloads {
             n += 1;
         }
         n
+    }
+
+    /// Redemandé par un téléphone alors qu'il est en échec : nouvel essai, de plus en plus espacé (10 min, 1 h, 6 h).
+    /// Avant, la demande était ignorée : le titre restait « Demandé à … » pour toujours sur le téléphone.
+    pub fn retry_requested(&self, ids: &[String], now: i64) -> usize {
+        let f = self.failures.lock().unwrap();
+        let mut n = 0;
+        for j in self.jobs.lock().unwrap().iter_mut() {
+            if !matches!(j.state, JobState::Failed(_)) || !ids.contains(&j.song.id) { continue }
+            let (tries, last) = f.get(&j.song.id).copied().unwrap_or((1, 0));
+            let wait = match tries { 0 | 1 => 10, 2 => 60, _ => 360 } * 60_000;
+            if now - last >= wait { j.state = JobState::Waiting; n += 1 }
+        }
+        n
+    }
+
+    /// Titres en échec et leur raison (envoyés aux téléphones avec les alertes).
+    pub fn failed(&self) -> Vec<(String, String)> {
+        self.jobs.lock().unwrap().iter().filter_map(|j| match &j.state { JobState::Failed(e) => Some((j.song.id.clone(), e.chars().take(200).collect())), _ => None }).take(200).collect()
     }
 
     pub fn is_queued(&self, id: &str) -> bool { self.jobs.lock().unwrap().iter().any(|j| j.song.id == id) }
@@ -126,6 +148,7 @@ impl Downloads {
         match result {
             Ok(()) => {
                 self.jobs.lock().unwrap().retain(|j| j.song.id != id);
+                self.failures.lock().unwrap().remove(id);
                 // Un titre est passé : YouTube a relâché le blocage
                 *self.blocked.lock().unwrap() = None;
             }
@@ -145,7 +168,10 @@ impl Downloads {
                     None => *b = Some(Blocked { since: now_ms(), next_try: now_ms() + BLOCK_RETRY_MS, video: id.to_string(), error: e }),
                 }
             }
-            Err(e) => self.set(id, JobState::Failed(e)),
+            Err(e) => {
+                { let mut f = self.failures.lock().unwrap(); let x = f.entry(id.to_string()).or_insert((0, 0)); *x = (x.0 + 1, now_ms()); }
+                self.set(id, JobState::Failed(e))
+            }
         }
     }
 
@@ -343,6 +369,12 @@ mod tests {
         let x = d.take_next(1).unwrap();
         d.finished(&x.id, Err("Video unavailable".into()));
         assert!(d.blocked().is_none() && matches!(d.snapshot()[0].state, JobState::Failed(_)));
+        // Raison donnée au téléphone, et nouvel essai quand il le redemande, mais pas tout de suite
+        let id = d.failed()[0].0.clone();
+        assert_eq!(d.retry_requested(&[id.clone()], now_ms()), 0);
+        assert_eq!(d.retry_requested(&["autre".into()], now_ms() + 11 * 60_000), 0);
+        assert_eq!(d.retry_requested(&[id], now_ms() + 11 * 60_000), 1);
+        assert!(d.failed().is_empty());
         // « Valider » : unblock relance tout de suite
         let d = Downloads::new();
         d.enqueue(vec![song("fffffffffff")], None, &have);
