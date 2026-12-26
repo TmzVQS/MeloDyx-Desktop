@@ -1761,7 +1761,7 @@ impl App {
                 g.full(|ui| {
                     ui.horizontal(|ui| {
                         let pl = p.platform.to_lowercase();
-                        let icon = if pl.contains("ios") || pl.contains("iphone") || pl.contains("android") { ic::DEVICE_MOBILE } else { ic::DESKTOP };
+                        let icon = if pl.contains("ipad") { ic::DEVICE_TABLET } else if pl.contains("ios") || pl.contains("iphone") || pl.contains("android") { ic::DEVICE_MOBILE } else { ic::DESKTOP };
                         ui.label(RichText::new(icon).size(24.0).color(accent()));
                         ui.vertical(|ui| {
                             ui.label(theme::semibold(&p.name));
@@ -1802,6 +1802,20 @@ impl App {
                         std::thread::spawn(move || match c.pair_with_link(&l) { Ok(p) => c.say(format!("Jumelé avec {}", p.name)), Err(e) => c.say(e) });
                     }
                 });
+                let paired = self.core.just_paired.lock().unwrap().clone();
+                if let Some(name) = paired {
+                    ui.add_space(10.0);
+                    egui::Frame::new().fill(Color32::from_rgb(52, 168, 83).gamma_multiply(0.16)).corner_radius(12).inner_margin(14).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(ic::CHECK_CIRCLE).size(30.0).color(Color32::from_rgb(52, 168, 83)));
+                            ui.vertical(|ui| {
+                                ui.label(theme::semibold(format!("Jumelé avec {name}")));
+                                ui.label(RichText::new("La synchronisation se fait toute seule quand les deux appareils sont sur le même Wi-Fi.").size(12.0).color(theme::weak(ui)));
+                            });
+                            if theme::tool(ui, "", "OK").clicked() { *self.core.just_paired.lock().unwrap() = None }
+                        });
+                    });
+                }
                 if let Some(link) = self.pairing.clone() {
                     if self.core.pairing_key.lock().unwrap().is_none() { self.pairing = None } else {
                         ui.add_space(10.0);

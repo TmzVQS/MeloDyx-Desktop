@@ -136,6 +136,8 @@ pub struct Core {
     pub tools: Tools,
     pub tools_status: Mutex<String>,
     pub pairing_key: Mutex<Option<Vec<u8>>>,
+    /// Dernier appareil jumelé : confirmation qui reste affichée dans « Mes appareils » (le message bref passait inaperçu).
+    pub just_paired: Mutex<Option<String>>,
     pub peer_states: Mutex<std::collections::HashMap<String, PeerState>>,
     pub log: Mutex<Vec<String>>,
     pub toast: Mutex<Option<(String, std::time::Instant)>>,
@@ -165,7 +167,7 @@ impl Core {
         let lib = Library::open(data_dir.join("donnees"), music);
         let core = Arc::new(Core {
             tools: Tools::new(data_dir.join("outils")), lib: Mutex::new(lib), settings: Mutex::new(settings), downloads: Downloads::new(),
-            tools_status: Mutex::new(String::new()), pairing_key: Mutex::new(None), peer_states: Mutex::new(Default::default()),
+            tools_status: Mutex::new(String::new()), pairing_key: Mutex::new(None), just_paired: Mutex::new(None), peer_states: Mutex::new(Default::default()),
             log: Mutex::new(vec![]), toast: Mutex::new(None), port: Mutex::new(0), ctx: Mutex::new(None), syncing: Mutex::new(false),
             discovered: Mutex::new(Default::default()), receiving: Mutex::new(()), busy_peers: Mutex::new(Default::default()), data_dir, settings_path,
             maj: Mutex::new(Default::default()), ytdlp_version: Mutex::new((None, String::new(), false)),
@@ -365,6 +367,7 @@ impl Core {
         if port == 0 { return None }
         let link = Peer::pairing_link(&self.me(), &format!("{}.local", computer_name()), &ip, port, &key);
         *self.pairing_key.lock().unwrap() = Some(key);
+        *self.just_paired.lock().unwrap() = None;
         Some(link)
     }
 
@@ -570,6 +573,7 @@ impl SyncHost for HostRef {
         }
         *self.0.pairing_key.lock().unwrap() = None;
         self.0.save_settings();
+        *self.0.just_paired.lock().unwrap() = Some(peer.name.clone());
         self.0.say(format!("Jumelé avec {}", peer.name));
     }
     fn export(&self) -> Backup { self.0.export() }
