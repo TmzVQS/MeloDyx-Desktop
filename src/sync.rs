@@ -203,20 +203,29 @@ pub fn start_server(host: Arc<dyn SyncHost>, port: u16) -> anyhow::Result<Server
     // Une demande = un fil : un envoi interrompu en plein milieu (téléphone mis en veille, Wi-Fi perdu) attend la suite
     // sans fin, et avec 4 fils partagés, 4 envois bloqués suffisaient pour que plus rien ne réponde (jumelage compris).
     // Au-delà de 64 demandes en cours, les suivantes sont refusées tout de suite (503) au lieu d'attendre.
-    static EN_COURS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    struct Fin;
-    impl Drop for Fin { fn drop(&mut self) { EN_COURS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst); } }
+    // Une demande coincée depuis plus d'une heure (envoi interrompu) ne compte plus : 64 d'entre elles suffisaient sinon pour
+    // que l'ordinateur ne réponde plus jusqu'au redémarrage.
+    static EN_COURS: std::sync::Mutex<Vec<(u64, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+    struct Fin(u64);
+    impl Drop for Fin { fn drop(&mut self) { EN_COURS.lock().unwrap().retain(|x| x.0 != self.0) } }
     let (s, h) = (server.clone(), host.clone());
     std::thread::spawn(move || {
-        for req in s.incoming_requests() {
-            if EN_COURS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 64 {
-                EN_COURS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        for (n, req) in s.incoming_requests().enumerate() {
+            let fin = Fin(((port as u64) << 48) | n as u64);
+            let full = {
+                let mut l = EN_COURS.lock().unwrap();
+                l.retain(|x| x.1.elapsed().as_secs() < 3600);
+                let full = l.len() >= 64;
+                if !full { l.push((fin.0, std::time::Instant::now())) }
+                full
+            };
+            if full {
                 h.log("Synchro : trop de demandes en cours, une est refusée".into());
                 reply(req, 503, vec![], "text/plain");
                 continue;
             }
             let h = h.clone();
-            std::thread::spawn(move || { let _fin = Fin; handle(&*h, req) });
+            std::thread::spawn(move || { let _fin = fin; handle(&*h, req) });
         }
     });
     Ok(Server { port, _server: server })

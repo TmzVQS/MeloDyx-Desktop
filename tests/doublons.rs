@@ -158,7 +158,7 @@ fn telecharger_et_relire_en_boucle() {
         if tour == 10 { l = Library::open(t.path().join("donnees"), m.clone()); }
     }
     assert_eq!(telecharges, titres.len(), "chaque titre une seule fois");
-    assert_eq!((l.tracks.len(), std::fs::read_dir(&m).unwrap().count()), (titres.len(), titres.len()));
+    assert_eq!((l.tracks.len(), std::fs::read_dir(&m).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "m4a")).count()), (titres.len(), titres.len()));
     assert!(l.tracks.iter().all(|t| t.id.starts_with("yt")), "liens YouTube gardés");
 }
 

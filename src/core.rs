@@ -8,7 +8,7 @@ use crate::model::*;
 use crate::sync::{self, Peer, SyncHost};
 use crate::tools::Tools;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -184,12 +184,12 @@ impl Core {
     }
 
     pub fn save_settings(&self) {
+        // Un seul enregistrement à la fois (la synchronisation enregistre aussi), pris avant la copie : sinon une version plus
+        // ancienne pouvait être écrite en dernier, sans le jumelage tout juste fait
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap();
         let s = self.settings.lock().unwrap().clone();
-        if let Ok(d) = serde_json::to_vec_pretty(&s) { // Un seul enregistrement à la fois (la synchronisation enregistre aussi), et d'un coup : ce fichier contient les jumelages
-            static ONE: Mutex<()> = Mutex::new(());
-            let _one = ONE.lock().unwrap();
-            write_file(&self.settings_path, &d);
-        }
+        if let Ok(d) = serde_json::to_vec_pretty(&s) { write_file(&self.settings_path, &d); }
     }
 
     /// Version de yt-dlp pour l'affichage, sans jamais bloquer la fenêtre : lancer yt-dlp prend une demi-seconde,
@@ -272,7 +272,14 @@ impl Core {
         // Fichiers déposés à la main dans le dossier de musique
         let c = self.clone();
         std::thread::spawn(move || loop {
-            let n = c.lib.lock().unwrap().scan();
+            // Dossier lu sans bloquer la bibliothèque : un disque externe endormi met plusieurs secondes à répondre
+            let (dir, known, v) = { let l = c.lib.lock().unwrap(); (l.music_dir.clone(), l.known_names(), l.version) };
+            let list = crate::library::list_folder(&dir, &known, 5);
+            let n = {
+                let mut l = c.lib.lock().unwrap();
+                // Bibliothèque modifiée entre-temps : la liste est périmée, relue au calme
+                match list { Some(x) if l.version == v && l.music_dir == dir => l.apply_listing(x), Some(_) => l.scan(), None => 0 }
+            };
             if n > 0 { c.say(format!("{n} morceau(x) ajouté(s) depuis le dossier")) }
             std::thread::sleep(Duration::from_secs(60));
         });
@@ -281,7 +288,9 @@ impl Core {
         let c = self.clone();
         std::thread::spawn(move || loop {
             let parallel = c.settings.lock().unwrap().parallel.clamp(1, 6);
-            if c.tools.ready() && let Some(song) = c.downloads.take_next(parallel) {
+            // Disque de la musique débranché : la file attend, au lieu de tout télécharger pour rien
+            let folder = c.lib.lock().unwrap().music_dir.is_dir();
+            if c.tools.ready() && folder && let Some(song) = c.downloads.take_next(parallel) {
                 let c2 = c.clone();
                 std::thread::spawn(move || {
                     let (format, music) = { let s = c2.settings.lock().unwrap(); (s.format, s.music_dir.clone().unwrap_or_else(default_music_dir)) };
@@ -293,8 +302,11 @@ impl Core {
                         // Un seul morceau rangé à la fois, avec ceux que les téléphones envoient
                         let _one = c2.receiving.lock().unwrap();
                         let mut lib = c2.lib.lock().unwrap();
-                        let new = lib.store(t, &tmp).map_err(|e| format!("Fichier non enregistré : {e}"))?;
+                        let new = lib.store(t.clone(), &tmp).map_err(|e| format!("Fichier non enregistré : {e}"))?;
                         if new { lib.relink_local_copies(&song.id) }
+                        // Le même son est déjà là sous un autre lien : la playlist pointe dessus, sinon le titre resterait
+                        // « manquant » et serait retéléchargé puis jeté chaque jour
+                        else if !lib.has(&song.id) && let Some(id) = lib.same_as(&t) { lib.relink(&song.id, &id) }
                         Downloads::note_done(&c2.done_file(), &song.id, now_ms());
                         Ok(())
                     });
@@ -533,7 +545,8 @@ impl Core {
         let (file, now) = (self.done_file(), now_ms());
         songs.retain(|s| {
             let stop = Downloads::runaway(&file, &s.id, now);
-            if stop { self.note(format!("« {} » déjà téléchargé 2 fois aujourd'hui : pas redemandé tout seul", s.title)) }
+            static SAID: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+            if stop && SAID.lock().unwrap().get_or_insert_default().insert(s.id.clone()) { self.note(format!("« {} » déjà téléchargé 2 fois aujourd'hui : pas redemandé tout seul", s.title)) }
             !stop
         });
         songs
@@ -552,27 +565,65 @@ impl Core {
     /// Playlists « Synchronisée avec la source » : les nouveaux titres arrivent (toutes les 12 h).
     pub fn refresh_sources(&self) {
         use crate::services;
-        let due: Vec<Playlist> = self.lib.lock().unwrap().playlists.iter()
-            .filter(|p| p.auto_sync && p.can_sync() && !p.is_smart() && now_ms() - p.last_sync > 12 * 3_600_000).cloned().collect();
+        if self.downloads.blocked().is_some() { return }
+        // Au plus un essai par heure et par playlist, même raté
+        static TRIED: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
+        let due: Vec<Playlist> = {
+            let mut tried = TRIED.lock().unwrap();
+            let tried = tried.get_or_insert_default();
+            let now = now_ms();
+            let v: Vec<Playlist> = self.lib.lock().unwrap().playlists.iter()
+                .filter(|p| p.auto_sync && p.can_sync() && !p.is_smart() && now - p.last_sync > 12 * 3_600_000 && now - tried.get(&p.id).copied().unwrap_or(0) > 3_600_000).cloned().collect();
+            for p in &v { tried.insert(p.id.clone(), now); }
+            v
+        };
+        // Titres de la source déjà cherchés sur YouTube : trouvés (plus jamais), ou introuvables (de nouveau après 7 jours)
+        let file = self.data_dir.join("sources-cherchees.json");
+        let mut seen: HashMap<String, i64> = std::fs::read(&file).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
         for p in due {
+            let mut whole = true;
+            let mut looked = vec![];
             let songs: Vec<Song> = if let Some(id) = p.source.strip_prefix("yt:") {
-                crate::youtube::playlist(id).map(|x| x.songs).unwrap_or_default()
-            } else if services::source_of(&p.source).is_some() && let Ok(i) = services::from_link(&p.source) {
+                match crate::youtube::playlist(id) { Ok(x) => x.songs, Err(_) => continue }
+            } else if services::source_of(&p.source).is_some() {
+                let Ok(i) = services::from_link(&p.source) else { continue };
                 // Ni ceux déjà là, ni ceux retirés à la main (ils reviendraient sous une autre vidéo)
                 let known: HashSet<String> = p.entries.iter().chain(&p.removed_entries).map(|e| title_key(&e.title)).collect();
-                i.songs.iter().filter(|s| !known.contains(&title_key(&s.title))).filter_map(|s| services::best_match(s).ok().flatten()).collect()
+                let mut out = vec![];
+                for s in i.songs.iter().filter(|s| !known.contains(&title_key(&s.title))) {
+                    let key = format!("{}|{}|{}", p.id, title_key(&s.title), norm(&s.artist));
+                    if seen.get(&key).is_some_and(|t| now_ms() - t < 7 * 86_400_000) { continue }
+                    match services::best_match(s) {
+                        Ok(Some(x)) => { out.push(x); looked.push((key, i64::MAX / 2)) }
+                        Ok(None) => looked.push((key, now_ms())),
+                        // YouTube ne répond plus : inutile d'insister, le reste au prochain essai
+                        Err(_) => { whole = false; break }
+                    }
+                }
+                out
             } else { continue };
-            if songs.is_empty() { continue }
             let fresh = {
                 let mut lib = self.lib.lock().unwrap();
                 // Supprimée ou désynchronisée pendant la lecture de la source : elle serait recréée
                 if !lib.playlists.iter().any(|x| x.id == p.id && x.source == p.source && x.auto_sync) { continue }
-                let (_, n) = lib.save_imported(&p.name, &p.source, &songs, None);
-                let Some(q) = lib.playlist(&p.id) else { continue };
-                if n == 0 || !q.auto_download { continue }
-                q.entries[q.entries.len() - n..].iter().map(|e| e.song()).collect::<Vec<_>>()
+                // Titre arrivé d'un autre appareil pendant la recherche : pas ajouté sous une seconde vidéo
+                let songs: Vec<Song> = if p.source.starts_with("yt:") { songs } else {
+                    let now: HashSet<String> = lib.playlist(&p.id).into_iter().flat_map(|q| q.entries.iter().chain(&q.removed_entries)).map(|e| title_key(&e.title)).collect();
+                    songs.into_iter().filter(|s| !now.contains(&title_key(&s.title))).collect()
+                };
+                // Même sans rien de nouveau : la date de vérification est notée, sinon la source était relue toutes les 5 minutes
+                let (_, n) = lib.save_source(&p.name, &p.source, &songs, None, true);
+                if !whole && let Some(q) = lib.playlists.iter_mut().find(|x| x.id == p.id) { q.last_sync = p.last_sync }
+                match lib.playlist(&p.id) {
+                    Some(q) if n > 0 && q.auto_download => q.entries[q.entries.len() - n..].iter().map(|e| e.song()).collect::<Vec<_>>(),
+                    _ => vec![],
+                }
             };
-            self.enqueue_for(fresh, Some(p.id.clone()));
+            if !looked.is_empty() {
+                seen.extend(looked);
+                if let Ok(d) = serde_json::to_vec(&seen) { write_file(&file, &d); }
+            }
+            if !fresh.is_empty() { self.enqueue_for(self.without_runaways(fresh), Some(p.id.clone())); }
         }
     }
 

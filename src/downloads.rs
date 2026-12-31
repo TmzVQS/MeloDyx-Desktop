@@ -155,7 +155,7 @@ impl Downloads {
         let mut m = read_done(file);
         m.entry(id.to_string()).or_default().push(now);
         m.retain(|_, v| { v.retain(|t| now - *t < DAY_MS); !v.is_empty() });
-        let _ = std::fs::write(file, serde_json::to_vec(&m).unwrap_or_default());
+        write_file(file, &serde_json::to_vec(&m).unwrap_or_default());
     }
 
     pub fn finished(&self, id: &str, result: Result<(), String>) {

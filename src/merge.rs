@@ -252,7 +252,7 @@ pub struct Backup {
     pub downloads: Vec<(String, String)>,
     pub playlist_covers: BTreeMap<String, String>,
     pub track_covers: BTreeMap<String, String>,
-    /// Morceaux supprimés (8 jours), pour les supprimer aussi sur les autres appareils.
+    /// Morceaux supprimés (un an), pour les supprimer aussi sur les autres appareils.
     pub deleted_tracks: Vec<DeletedTrack>,
     /// Effacements de l'historique, à refaire sur les autres appareils.
     pub history_cleared: Vec<Cleared>,
@@ -371,7 +371,7 @@ mod tests {
     fn deleted_tracks() {
         let now = now_ms();
         let d = |id: &str, at| DeletedTrack { id: id.into(), title: "Sh-Boom".into(), artist: "The Chords".into(), dur: 147, at };
-        let old = now - 9 * 86_400_000;
+        let old = now - (DELETED_DAYS + 1) * 86_400_000;
         let m = merge_deleted(&[d("a", now - 10), d("b", old)], &[d("a", now)], now);
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].at, now);

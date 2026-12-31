@@ -208,7 +208,7 @@ impl Tools {
     fn update_ytdlp_dated(&self, name: &str) -> anyhow::Result<()> {
         use sha2::Digest;
         let base = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
-        let sums = ureq::get(format!("{base}/SHA2-256SUMS")).header("User-Agent", UA).call()?.body_mut().read_to_string()?;
+        let sums = AGENT.get(format!("{base}/SHA2-256SUMS")).header("User-Agent", UA).call()?.body_mut().read_to_string()?;
         let root = self.ytdlp_root();
         // Déjà la dernière version : rien à télécharger
         if self.ytdlp_folders().last().and_then(|p| std::fs::read_to_string(p.with_file_name("SHA2-256SUMS")).ok()).is_some_and(|s| s == sums) { return Ok(()) }
@@ -305,8 +305,14 @@ impl Tools {
     }
 }
 
+/// Avec des délais : sans eux, une connexion perdue en route bloquait les téléchargements jusqu'au redémarrage.
+pub static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+    let s = std::time::Duration::from_secs;
+    ureq::Agent::config_builder().timeout_connect(Some(s(15))).timeout_recv_response(Some(s(60))).timeout_recv_body(Some(s(30 * 60))).build().into()
+});
+
 pub fn download(url: &str, dest: &Path) -> anyhow::Result<()> {
-    let mut res = ureq::get(url).header("User-Agent", UA).call()?;
+    let mut res = AGENT.get(url).header("User-Agent", UA).call()?;
     let mut reader = res.body_mut().with_config().limit(1 << 31).reader();
     let tmp = dest.with_extension("part");
     {

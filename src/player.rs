@@ -295,7 +295,8 @@ impl Player {
     pub fn pause(&mut self) {
         self.saved_pos = self.position();
         for v in &self.voices { v.pause() }
-        if let Some((old, _)) = self.fading.take() { self.voices[old].stop() }
+        // Pause pendant un fondu : le titre qui arrivait reprendra à son vrai volume, pas à celui du fondu
+        if let Some((old, _)) = self.fading.take() { self.voices[old].stop(); self.apply_volume() }
         self.playing = false;
         self.save();
     }
@@ -665,5 +666,15 @@ mod tests {
         assert!(fondu, "l'ancien titre continue pendant le fondu");
         assert!(p.ended && p.listen_to_record.is_some());
         assert_eq!(p.restore_position(), 0.0, "relancer repart du début");
+        // Pause pendant un fondu : la reprise se fait au volume normal
+        p.set_volume(0.01);
+        p.set_queue(vec![chanson(0), chanson(1)], 0, false);
+        p.load(0, &son, 0.0, 6.0, true);
+        p.index = 1;
+        std::thread::sleep(Duration::from_millis(300));
+        p.fading = Some((1 - p.active, Instant::now() + Duration::from_secs(3)));
+        p.voices[p.active].set_volume(0.0);
+        p.pause();
+        assert_eq!(p.voices[p.active].volume(), p.level());
     }
 }

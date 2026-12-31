@@ -53,7 +53,7 @@ pub fn emplacement() -> Option<PathBuf> {
 /// Dernière version publiée, si elle est plus récente que celle-ci et que son fichier pour ce système est en ligne.
 pub fn verifier() -> anyhow::Result<Option<Offre>> {
     if emplacement().is_none() { return Ok(None) }
-    let mut res = ureq::get(&format!("https://api.github.com/repos/{DEPOT}/releases/latest"))
+    let mut res = crate::tools::AGENT.get(&format!("https://api.github.com/repos/{DEPOT}/releases/latest"))
         .header("User-Agent", "MeloDyx").header("Accept", "application/vnd.github+json").call()?;
     let v: serde_json::Value = serde_json::from_reader(res.body_mut().as_reader())?;
     let tag = v["tag_name"].as_str().unwrap_or_default();

@@ -236,9 +236,14 @@ pub fn best_match(r: &SongRef) -> anyhow::Result<Option<Song>> {
     let q = [r.artist.as_str(), r.title.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" ");
     let (items, _) = youtube::search(&q, youtube::Filter::Songs)?;
     let (nt, na) = (norm(&r.title), norm(&r.artist));
-    Ok(items.into_iter().filter_map(|i| i.song).take(5)
-        .map(|s| { let sc = score(&nt, &na, &norm(&s.title), &norm(&s.artist)); (s, sc) })
-        .filter(|(_, sc)| sc.0 >= 2).max_by_key(|(_, sc)| sc.0 + sc.1).map(|(s, _)| s))
+    // À égalité, le premier résultat, comme sur l'iPhone : sinon chaque appareil ajoutait sa propre vidéo du même titre
+    let mut best: Option<(Song, i32)> = None;
+    for s in items.into_iter().filter_map(|i| i.song).take(5) {
+        let sc = score(&nt, &na, &norm(&s.title), &norm(&s.artist));
+        let total = (sc.0 + sc.1) as i32;
+        if sc.0 >= 2 && best.as_ref().is_none_or(|b| total > b.1) { best = Some((s, total)) }
+    }
+    Ok(best.map(|(s, _)| s))
 }
 
 // ───────────── Récap ─────────────

@@ -21,7 +21,7 @@ pub struct Library {
     pub stats: HashMap<String, PlayStat>,
     pub listens: Vec<Listen>,
     pub edits: BTreeMap<String, TrackEdit>,
-    /// Morceaux supprimés ces 8 derniers jours (transmis aux autres appareils).
+    /// Morceaux supprimés cette dernière année (transmis aux autres appareils).
     pub deleted: Vec<DeletedTrack>,
     /// Effacements de l'historique (transmis aux autres appareils).
     pub cleared: Vec<Cleared>,
@@ -38,7 +38,12 @@ fn write_json<T: Serialize>(path: &Path, v: &T) {
 }
 
 fn read_json<T: for<'a> Deserialize<'a>>(path: &Path) -> Option<T> {
-    let data = std::fs::read(path).ok()?;
+    // Erreur passagère du disque : réessayé, sinon le prochain enregistrement remplacerait le vrai fichier par du vide
+    let data = (0..5).find_map(|k| match std::fs::read(path) {
+        Ok(d) => Some(Some(d)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => { std::thread::sleep(std::time::Duration::from_millis(100 << k)); None }
+    }).flatten()?;
     let v = serde_json::from_slice(&data).ok();
     // Fichier illisible : gardé à côté, sinon le prochain enregistrement l'effacerait pour de bon
     if v.is_none() { let _ = std::fs::copy(path, path.with_extension("json.abime")); }
@@ -68,7 +73,8 @@ fn replaced(p: &mut Playlist, old: &HashSet<String>, new: &HashSet<String>) {
 impl Library {
     pub fn open(data_dir: PathBuf, music_dir: PathBuf) -> Library {
         let _ = std::fs::create_dir_all(&data_dir);
-        let _ = std::fs::create_dir_all(&music_dir);
+        // Pas à la place d'un disque débranché (« /media/moi/Disque/Musique » sans le disque) : seulement si l'endroit existe
+        if music_dir.ancestors().skip(1).take(2).any(|p| p.is_dir()) { let _ = std::fs::create_dir_all(&music_dir); }
         let all: Vec<Playlist> = read_json(&data_dir.join("playlists.json")).unwrap_or_default();
         let limit = now_ms() - TRASH_DAYS * 86_400_000;
         let mut tombstones: BTreeMap<String, Millis> = read_json(&data_dir.join("playlists-effacees.json")).unwrap_or_default();
@@ -82,7 +88,7 @@ impl Library {
             by_title: Default::default(),
             stats: read_json::<Vec<PlayStat>>(&data_dir.join("history.json")).unwrap_or_default().into_iter().map(|s| (s.id.clone(), s)).collect(),
             listens: std::fs::read(data_dir.join("listens.tsv")).map(|t| parse_tsv(&String::from_utf8_lossy(&t))).unwrap_or_default(),
-            edits: read_json(&data_dir.join("track_edits.json")).unwrap_or_default(),
+            edits: nfc_edits(read_json(&data_dir.join("track_edits.json")).unwrap_or_default()),
             deleted: merge_deleted(&read_json::<Vec<DeletedTrack>>(&data_dir.join("morceaux-supprimes.json")).unwrap_or_default(), &[], now_ms()),
             data_dir, music_dir, version: 1,
         };
@@ -152,7 +158,7 @@ impl Library {
             for (i, t) in self.tracks.iter().enumerate() {
                 let k = title_key(&t.title);
                 // Titre corrigé à la main : retrouvé sous les deux
-                if let Some(e) = self.edits.get(&t.file_name).and_then(|e| e.title.as_ref()).map(|e| title_key(e)).filter(|e| *e != k) { by.entry(e).or_default().push(i) }
+                if let Some(e) = self.edit_of(&t.file_name).and_then(|e| e.title.as_ref()).map(|e| title_key(e)).filter(|e| *e != k) { by.entry(e).or_default().push(i) }
                 by.entry(k).or_default().push(i);
             }
             *m = (self.version, self.tracks.len(), by);
@@ -167,7 +173,7 @@ impl Library {
         let mut x = crate::sync::SongIndex::default();
         for t in self.tracks.iter().filter(|t| !without.contains(&t.id)) {
             x.add_track(t);
-            if self.edits.get(&t.file_name).is_some_and(|e| !e.is_empty()) { let d = self.display(t); x.add(&d.title, &d.artist, d.duration_sec, 0, "") }
+            if self.edit_of(&t.file_name).is_some_and(|e| !e.is_empty()) { let d = self.display(t); x.add(&d.title, &d.artist, d.duration_sec, 0, "") }
         }
         x
     }
@@ -198,7 +204,7 @@ impl Library {
     /// Le morceau tel qu'affiché (corrections appliquées).
     pub fn display(&self, t: &LocalTrack) -> LocalTrack {
         let mut x = t.clone();
-        if let Some(e) = self.edits.get(&t.file_name) {
+        if let Some(e) = self.edit_of(&t.file_name) {
             if let Some(v) = &e.title { x.title = v.clone() }
             if let Some(v) = &e.artist { x.artist = v.clone() }
             if let Some(v) = &e.album { x.album = v.clone() }
@@ -227,10 +233,6 @@ impl Library {
         if let Err(e) = std::fs::rename(tmp, self.music_dir.join(&t.file_name)) {
             let _ = std::fs::remove_file(tmp);
             return Err(e)
-        }
-        // Une ancienne fiche ou une ancienne correction à ce nom (fichier effacé depuis) ne concerne pas ce morceau
-        if self.edits.get(&t.file_name).is_some_and(|e| !e.is_empty()) && !self.tracks.iter().any(|x| x.file_name == t.file_name) {
-            self.set_edit(&t.file_name.clone(), TrackEdit::default());
         }
         self.add_track(t);
         Ok(true)
@@ -264,8 +266,13 @@ impl Library {
             }
             Some(g)
         }).collect();
+        let names: HashMap<String, String> = self.tracks.iter().filter(|t| ids.contains(&t.id)).map(|t| (t.id.clone(), t.file_name.clone())).collect();
         let done = self.remove_files(ids);
         let gone: Vec<DeletedTrack> = gone.into_iter().filter(|g| done.contains(&g.id)).collect();
+        // Vraiment supprimé (pas un doublon) : sa correction part avec lui, sinon un futur fichier du même nom en hériterait
+        for g in gone.iter().filter(|g| !g.title.is_empty()) {
+            if let Some(n) = names.get(&g.id) && self.edit_of(n).is_some_and(|e| !e.is_empty()) { self.set_edit(n, TrackEdit::default()) }
+        }
         self.deleted = merge_deleted(&self.deleted, &gone, now);
         write_json(&self.data_dir.join("morceaux-supprimes.json"), &self.deleted);
         self.drop_deleted_from_playlists();
@@ -274,7 +281,7 @@ impl Library {
     }
 
     /// Titres supprimés (ici ou ailleurs) qui traînent dans des playlists : retirés (retrait synchronisé). Sinon ils
-    /// restent « à télécharger » et reviennent en double au bout de 8 jours.
+    /// restent « à télécharger » et reviennent en double plus tard.
     pub fn drop_deleted_from_playlists(&mut self) {
         let have = self.ids();
         // Un doublon retiré (sans titre) n'est pas un morceau supprimé : sans autre copie ici, la playlist le garde
@@ -337,44 +344,41 @@ impl Library {
 
     pub fn total_bytes(&self) -> i64 { self.tracks.iter().map(|t| t.size_bytes).sum() }
 
+    /// La copie déjà là qui a fait refuser [t] par [`Library::store`].
+    pub fn same_as(&self, t: &LocalTrack) -> Option<String> {
+        self.tracks.iter().find(|x| { let mut i = crate::sync::SongIndex::default(); i.add_track(x); i.has_track(t) }).map(|x| x.id.clone())
+    }
+
+    pub fn known_names(&self) -> HashSet<String> { self.tracks.iter().map(|t| nfc(&t.file_name)).collect() }
+
     /// Fichiers ajoutés à la main dans le dossier, et fiches dont le fichier a disparu.
     pub fn scan(&mut self) -> usize {
-        // Dossier illisible (disque externe débranché, pas encore monté) : rien n'est retiré de la bibliothèque,
-        // sinon tous les morceaux disparaîtraient et reviendraient comme de nouveaux fichiers sans leur lien YouTube
-        let Ok(rd) = std::fs::read_dir(&self.music_dir) else { return 0 };
+        match list_folder(&self.music_dir, &self.known_names(), 0) { Some(l) => self.apply_listing(l), None => 0 }
+    }
+
+    /// Le dossier lu par [`list_folder`] (sans bloquer la bibliothèque), appliqué.
+    pub fn apply_listing(&mut self, Listing { present, mut fresh }: Listing) -> usize {
         // Comparés sous une même forme : un disque Mac (HFS+) rend « é » en deux caractères (e + accent). Sans ça, chaque
         // titre accentué passait pour disparu puis pour un nouveau fichier, et était retéléchargé en « (2) », « (3) »…
-        let known: HashSet<String> = self.tracks.iter().map(|t| nfc(&t.file_name)).collect();
-        // Les noms lus une fois dans le dossier : pas d'accès disque par morceau pour savoir s'il est encore là
-        let mut present: HashMap<String, String> = HashMap::new();
-        let mut added = 0;
-        let mut fresh = vec![];
-        for e in rd.flatten() {
-            let p = e.path();
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let key = nfc(&name);
-            // Sur Mac, les deux formes ouvrent le même fichier : une seule est gardée partout
-            let name = if cfg!(target_os = "macos") { key.clone() } else { name };
-            present.insert(key.clone(), name.clone());
-            let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if known.contains(&key) || !AUDIO_EXT.contains(&ext.as_str()) || name.starts_with('.') { continue }
-            let mut t = read_tags(&p);
-            t.id = format!("{LOCAL_PREFIX}{}", hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(name.as_bytes())[..10]));
-            t.file_name = name;
-            t.added_at = now_ms();
-            fresh.push(t);
-            added += 1;
-        }
+        let known = self.known_names();
+        fresh.retain(|t| !known.contains(&nfc(&t.file_name)));
+        let added = fresh.len();
         // Aucun de mes fichiers dans le dossier : c'est un disque débranché dont il ne reste que le dossier vide, pas une
         // bibliothèque effacée fichier par fichier
-        if self.tracks.len() >= 5 && !known.iter().any(|k| present.contains_key(k)) { return 0 }
-        self.tracks.extend(fresh);
-        let before = self.tracks.len();
+        // La marque dit que c'est bien le dossier de cette bibliothèque. Sans elle (dossier vide à la place du disque, nouveau
+        // dossier choisi dans les réglages), un seul fichier arrivé là suffisait pour que tous les autres soient oubliés
+        let here = known.iter().filter(|k| present.contains_key(*k)).count();
+        let mark = self.music_dir.join(FOLDER_MARK);
+        let marked = mark.is_file();
+        let ours = (marked || here * 2 >= known.len()) && (known.len() < 5 || here > 0);
+        if ours && !marked { let _ = std::fs::write(&mark, b"Dossier de musique de MeloDyx"); }
+        let before = self.tracks.len() + added;
         let mut renamed = false;
         self.tracks.retain_mut(|t| match present.get(&nfc(&t.file_name)) {
             Some(name) => { if *name != t.file_name { t.file_name = name.clone(); renamed = true } true }
-            None => false,
+            None => !ours,
         });
+        self.tracks.extend(fresh);
         let found = self.restore_ids();
         if added > 0 || renamed || found > 0 || before != self.tracks.len() { self.save_tracks() }
         added
@@ -465,9 +469,12 @@ impl Library {
         for v in [&mut e.title, &mut e.artist, &mut e.album] { *v = v.take().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) }
         e.at = now_ms();
         // Vide : gardée avec sa date (« infos d'origine »), sinon l'ancienne correction revenait de l'autre appareil
-        self.edits.insert(file_name.into(), e);
+        self.edits.insert(nfc(file_name), e);
         self.save_edits();
     }
+
+    /// La correction d'un fichier (rangée sous son nom en NFC, quel que soit le nom rendu par le disque).
+    pub fn edit_of(&self, file_name: &str) -> Option<&TrackEdit> { if file_name.is_ascii() { self.edits.get(file_name) } else { self.edits.get(&nfc(file_name)) } }
 
     // ───────────── Playlists ─────────────
 
@@ -504,14 +511,18 @@ impl Library {
     }
 
     /// Collection importée : nouveaux titres ajoutés à la fin, ceux retirés à la main ne reviennent pas.
-    pub fn save_imported(&mut self, name: &str, source: &str, songs: &[Song], auto_download: Option<bool>) -> (String, usize) {
+    pub fn save_imported(&mut self, name: &str, source: &str, songs: &[Song], auto_download: Option<bool>) -> (String, usize) { self.save_source(name, source, songs, auto_download, false) }
+
+    /// [refresh] : mise à jour automatique d'une playlist synchronisée, pas une action de l'utilisateur.
+    pub fn save_source(&mut self, name: &str, source: &str, songs: &[Song], auto_download: Option<bool>, refresh: bool) -> (String, usize) {
         let now = now_ms();
         if !source.is_empty() && let Some(p) = self.playlists.iter_mut().find(|p| p.source == source) {
             let known: HashSet<String> = p.entries.iter().map(|e| e.id.clone()).collect();
             let fresh: Vec<Entry> = songs.iter().filter(|s| !known.contains(&s.id) && !p.removed.contains(&s.id)).map(|s| Entry::of(s, now)).collect();
             let n = fresh.len();
             p.entries.extend(fresh);
-            if n > 0 { p.updated = now }
+            // Juste après la version connue, pas « maintenant » : sinon une playlist supprimée ailleurs entre-temps revenait
+            if n > 0 { p.updated = if refresh { p.updated + 1 } else { now } }
             p.last_sync = now;
             if let Some(a) = auto_download { p.auto_download = a }
             let id = p.id.clone();
@@ -669,6 +680,8 @@ impl Library {
         if !self.music_dir.is_dir() { return 0 }
         let mut gone = HashSet::new();
         for (keep, others) in choices {
+            // La copie à garder a disparu depuis l'affichage de la page (synchronisation) : les autres restent
+            if !self.track(keep).is_some_and(|t| self.path_of(t).is_file()) { continue }
             let mut keep = keep.clone();
             let mut others = others.clone();
             // La copie gardée n'a plus de lien YouTube mais une autre l'a : elle le reprend, sinon le titre serait
@@ -859,7 +872,7 @@ impl Library {
             self.cleared = m.history_cleared.clone();
             self.save_history();
         }
-        if m.edits != self.edits { self.edits = m.edits.clone(); self.save_edits() }
+        let e = nfc_edits(m.edits.clone()); if e != self.edits { self.edits = e; self.save_edits() }
         // Morceaux supprimés sur un autre appareil : supprimés ici aussi (s'ils étaient là avant)
         let deleted = merge_deleted(&self.deleted, &m.deleted_tracks, now_ms());
         if deleted != self.deleted {
@@ -933,7 +946,7 @@ impl Library {
             let (stats, listens) = merge::history(&self.stats.values().cloned().collect::<Vec<_>>(), &self.listens, &b.stats, &b.listens, &self.ids(), &self.cleared);
             self.stats = stats.into_iter().map(|s| (s.id.clone(), s)).collect();
             self.listens = listens;
-            self.edits.extend(b.edits.iter().map(|(k, e)| (k.clone(), TrackEdit { at: now, ..e.clone() })));
+            self.edits.extend(b.edits.iter().map(|(k, e)| (nfc(k), TrackEdit { at: now, ..e.clone() })));
             self.save_playlists();
             self.save_history();
             self.save_edits();
@@ -954,6 +967,44 @@ const HIDDEN: &str = ".melodyx-";
 
 /// Nom caché dans le dossier de musique, le temps que le fichier soit complet (la vérification du dossier l'ignore).
 pub fn hidden_name(music_dir: &Path, ext: &str) -> PathBuf { music_dir.join(format!("{HIDDEN}{}.{ext}", new_id())) }
+
+/// Corrections rangées sous le nom en NFC ; deux formes du même nom : la plus récente.
+fn nfc_edits(m: BTreeMap<String, TrackEdit>) -> BTreeMap<String, TrackEdit> {
+    let mut out: BTreeMap<String, TrackEdit> = BTreeMap::new();
+    for (k, e) in m { let k = nfc(&k); if out.get(&k).is_none_or(|x| x.at < e.at) { out.insert(k, e); } }
+    out
+}
+
+/// Marque posée dans le dossier de musique (voir [`Library::apply_listing`]).
+const FOLDER_MARK: &str = ".dossier-melodyx";
+
+/// Le contenu du dossier de musique : noms présents (comparés en NFC → tels quels), et fichiers inconnus avec leurs infos.
+pub struct Listing { present: HashMap<String, String>, fresh: Vec<LocalTrack> }
+
+/// Lit le dossier. None s'il est illisible, même en partie (disque externe débranché, pas encore monté) : rien n'est alors
+/// retiré de la bibliothèque. Un fichier modifié il y a moins de [settle] secondes (copie en cours) attend le passage suivant.
+pub fn list_folder(dir: &Path, known: &HashSet<String>, settle: u64) -> Option<Listing> {
+    use unicode_normalization::UnicodeNormalization;
+    let mut l = Listing { present: HashMap::new(), fresh: vec![] };
+    for e in std::fs::read_dir(dir).ok()? {
+        let p = e.ok()?.path();
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let key = nfc(&name);
+        // Sur Mac, les deux formes d'un accent ouvrent le même fichier : une seule est gardée. Mais pas pour quelques signes
+        // japonais (U+FA19…), que HFS+ distingue de leur forme habituelle : là, le nom du disque reste tel quel
+        let name = if cfg!(target_os = "macos") && key.nfd().collect::<String>() == name { key.clone() } else { name };
+        l.present.insert(key.clone(), name.clone());
+        let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if known.contains(&key) || !AUDIO_EXT.contains(&ext.as_str()) || name.starts_with('.') { continue }
+        if settle > 0 && std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() < settle) { continue }
+        let mut t = read_tags(&p);
+        t.id = format!("{LOCAL_PREFIX}{}", hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(name.as_bytes())[..10]));
+        t.file_name = name;
+        t.added_at = now_ms();
+        l.fresh.push(t);
+    }
+    Some(l)
+}
 
 /// Fichiers cachés laissés par une coupure (plus d'une heure).
 pub fn clean_hidden(music_dir: &Path) {
@@ -1037,6 +1088,13 @@ pub fn find_duplicates(tracks: Vec<LocalTrack>, uses: &HashMap<String, usize>) -
 
 /// Infos lues dans un fichier audio (lofty).
 pub fn read_tags(path: &Path) -> LocalTrack {
+    // Un fichier abîmé qui ferait planter la lecture des infos ne doit pas emporter l'appli
+    std::panic::catch_unwind(|| tags_of(path)).unwrap_or_else(|_| LocalTrack {
+        title: path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+        size_bytes: std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0), ..Default::default() })
+}
+
+fn tags_of(path: &Path) -> LocalTrack {
     use lofty::prelude::*;
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);

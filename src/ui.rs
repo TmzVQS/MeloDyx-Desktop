@@ -80,6 +80,7 @@ pub struct App {
     rename: Option<(String, String)>,
     rename_focused: bool,
     recap_period: usize,
+    recap_cache: Option<((u64, usize, i64), services::Recap)>,
     dups: Option<Vec<Vec<crate::model::LocalTrack>>>,
     /// Copies en trop, comptées à part pour la barre latérale (version de la bibliothèque comptée, nombre).
     dup_count: Arc<std::sync::Mutex<(u64, usize)>>,
@@ -161,7 +162,7 @@ type HomeLists = (Vec<Song>, Vec<Song>, Vec<Song>, Vec<(String, String, Vec<Song
 struct Radio { key: String, video: Option<String>, list: Option<String>, first: Option<Song> }
 
 struct Confirm { title: String, text: String, button: &'static str, act: Act }
-enum Act { Delete(HashSet<String>), EmptyTrash, ClearHistory, KeepBest }
+enum Act { Delete(HashSet<String>), EmptyTrash, ClearHistory, ClearHour, KeepBest }
 
 /// Message de yt-dlp (en anglais, technique) dit simplement.
 pub fn friendly(e: &str) -> String {
@@ -221,7 +222,7 @@ impl App {
             covers: crate::covers::Covers::new(&cc.egui_ctx), now_tab: 0, now_color: None, confirm: None, anchor: None, sugg_due: None, sugg_seq: Default::default(), query: String::new(),
             submitted: String::new(), filter: youtube::Filter::Songs, lib_filter: String::new(), side: Side::None, pending_load: None,
             pairing: None, pair_input: String::new(), import_link: String::new(), import_text: String::new(), import_name: String::new(),
-            new_name: String::new(), rename: None, rename_focused: false, recap_period: 1, dups: None, dup_count: Default::default(), dup_busy: Default::default(), status: String::new(), selected: HashSet::new(), edit: None,
+            new_name: String::new(), rename: None, rename_focused: false, recap_period: 1, recap_cache: None, dups: None, dup_count: Default::default(), dup_busy: Default::default(), status: String::new(), selected: HashSet::new(), edit: None,
             media: Default::default(), sort: (SortBy::Added, false), settings_tab: 0, robot_video: String::new(), robot_browser: String::new(), show_shortcuts: false, outputs: vec![], outputs_rx: None, outputs_loaded: false, title_shown: String::new(),
             focus_search: false, settings_dirty: false, maj_check: Default::default(), views: Default::default(), content_rect: egui::Rect::NOTHING, artist_sel: None, lyrics_follow: (String::new(), None), lyrics_user_at: None,
         };
@@ -2212,9 +2213,11 @@ impl App {
                     let n = self.core.lib.lock().unwrap().listens.len();
                     g.row(&format!("{n} écoutes enregistrées"), "elles servent au récap et aux playlists intelligentes", |ui| {
                         if theme::danger(ui, "", "Tout effacer").clicked() {
-                            self.confirm = Some(Confirm { title: "Effacer tout l'historique ?".into(), text: format!("Les {n} écoutes et le récap sont effacés de cet ordinateur."), button: "Tout effacer", act: Act::ClearHistory });
+                            self.confirm = Some(Confirm { title: "Effacer tout l'historique ?".into(), text: format!("Les {n} écoutes et le récap sont effacés, ici et sur tes appareils jumelés."), button: "Tout effacer", act: Act::ClearHistory });
                         }
-                        if theme::tool(ui, "", "Effacer la dernière heure").clicked() { let n = self.core.lib.lock().unwrap().clear_history(now_ms() - 3_600_000); self.core.say(format!("{n} écoute(s) effacée(s)")) }
+                        if theme::tool(ui, "", "Effacer la dernière heure").clicked() {
+                            self.confirm = Some(Confirm { title: "Effacer la dernière heure ?".into(), text: "Les écoutes de la dernière heure sont effacées, ici et sur tes appareils jumelés.".into(), button: "Effacer", act: Act::ClearHour });
+                        }
                     });
                 });
             }
@@ -2261,6 +2264,9 @@ impl App {
             lib.music_dir = d.clone();
             let _ = std::fs::create_dir_all(d);
             lib.scan();
+            let away = lib.tracks.iter().filter(|t| !lib.path_of(t).is_file()).count();
+            drop(lib);
+            if away > 0 { self.core.say(format!("{} resté{} dans l'ancien dossier : déplace les fichiers dans le nouveau, ils seront reconnus", plural(away, "morceau"), if away > 1 { "s" } else { "" })) }
         }
         if s.crossfade != before.crossfade { self.player.crossfade = s.crossfade }
         if s.speed != before.speed { self.player.set_speed(s.speed) }
@@ -2277,7 +2283,13 @@ impl App {
         let output_changed = s.output != before.output;
         let changed = serde_json::to_string(&s).ok() != serde_json::to_string(&before).ok();
         if changed {
-            *self.core.settings.lock().unwrap() = s.clone();
+            {
+                // Jumelage ou synchronisation arrivés pendant que la page était ouverte : gardés
+                let mut cur = self.core.settings.lock().unwrap();
+                if serde_json::to_string(&s.peers).ok() == serde_json::to_string(&before.peers).ok() { s.peers = cur.peers.clone() }
+                if s.last_backup == before.last_backup { s.last_backup = cur.last_backup }
+                *cur = s.clone();
+            }
             // Curseurs : enregistrés quand on lâche la souris
             if ui.input(|i| i.pointer.any_down()) { self.settings_dirty = true } else { self.core.save_settings() }
         }
@@ -2326,7 +2338,13 @@ impl App {
             2 => chrono::NaiveDate::from_ymd_opt(now.year(), 1, 1).and_then(|d| d.and_hms_opt(0, 0, 0)).map(|d| d.and_local_timezone(chrono::Local).unwrap().timestamp_millis()).unwrap_or(0),
             _ => 0,
         };
-        let r = services::recap(&self.core.lib.lock().unwrap().listens, from);
+        // Recalculé seulement si l'historique ou la période change (à la minute), pas à chaque image
+        let r = {
+            let lib = self.core.lib.lock().unwrap();
+            let key = (lib.version, self.recap_period, from / 60_000);
+            if self.recap_cache.as_ref().is_none_or(|c| c.0 != key) { self.recap_cache = Some((key, services::recap(&lib.listens, from))) }
+            self.recap_cache.as_ref().map(|c| c.1.clone()).unwrap_or_default()
+        };
         if r.listens == 0 { theme::empty_state(ui, ic::CHART_BAR, "Pas encore d'écoutes", "Ton récap se remplit au fil de tes écoutes, ici et sur tes autres appareils."); return }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
@@ -3165,6 +3183,7 @@ impl App {
             },
             Act::EmptyTrash => { lib.empty_trash(); "Corbeille vidée".into() }
             Act::ClearHistory => { lib.clear_history(0); "Historique effacé".into() }
+            Act::ClearHour => { let n = lib.clear_history(now_ms() - 3_600_000); format!("{n} écoute(s) effacée(s)") }
             Act::KeepBest => {
                 let all: Vec<_> = self.dups.take().unwrap_or_default().iter().map(|g| (g[0].id.clone(), g[1..].iter().map(|t| t.id.clone()).collect::<Vec<_>>())).collect();
                 match lib.keep_all(&all) { 0 => NO_FOLDER.into(), n => format!("{n} fichier{} en double supprimé{}", if n > 1 { "s" } else { "" }, if n > 1 { "s" } else { "" }) }

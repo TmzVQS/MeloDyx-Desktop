@@ -479,7 +479,7 @@ const VERSION_WORDS: [&str; 32] = [
 pub fn version_of(title: &str) -> String {
     use std::sync::LazyLock;
     static BRACKETS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[(\[](.*?)[)\]]").unwrap());
-    static PARTS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\b(?:part|pt|partie|vol|volume|chapter|chapitre|act|acte)\s+([0-9]+|[ivx]+)\b").unwrap());
+    static PARTS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\b(?:part|pt|partie|vol|volume|chapter|chapitre|act|acte|op|opus|no|n)\s+([0-9]+|[ivx]+)\b").unwrap());
     if !title.contains(['(', '[', '（', '［']) { return String::new() }
     let t = fold(title);
     let mut found = BTreeSet::new();
@@ -590,7 +590,8 @@ pub struct DeletedTrack {
     pub at: Millis,
 }
 
-pub const DELETED_DAYS: i64 = 8;
+/// Un an : après 8 jours, un appareil resté éteint plus longtemps ramenait les morceaux supprimés sur tous les autres.
+pub const DELETED_DAYS: i64 = 365;
 
 impl DeletedTrack {
     /// Ce morceau (identifiant, ou même titre, artiste et durée à 3 s près), s'il était là avant la suppression.

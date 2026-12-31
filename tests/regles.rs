@@ -61,7 +61,7 @@ fn rangement_sans_doublon() {
     let p = tmp(&l);
     assert!(l.store(t("live", "T (Live)"), &p).unwrap());
     assert_eq!(l.track("live").unwrap().file_name, "A - T (2).m4a");
-    assert_eq!(std::fs::read_dir(&l.music_dir).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(&l.music_dir).unwrap().flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).count(), 2);
     assert_eq!((l.scan(), l.tracks.len()), (0, 2));
 }
 
