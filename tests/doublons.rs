@@ -126,3 +126,51 @@ fn page_doublons() {
     attendre(&mut h);
     assert_eq!(core.lib.lock().unwrap().tracks.len(), 1);
 }
+
+/// La boucle de fin décembre 2026 : téléchargé, relu sur le disque, redemandé… Lancer aussi sur un disque HFS+
+/// (MELO_DISQUE=/Volumes/…), qui rend les accents décomposés.
+#[test]
+fn telecharger_et_relire_en_boucle() {
+    use unicode_normalization::UnicodeNormalization;
+    let t = match std::env::var("MELO_DISQUE") { Ok(d) => tempfile::tempdir_in(d).unwrap(), _ => tempfile::tempdir().unwrap() };
+    let m = t.path().join("musique");
+    std::fs::create_dir_all(&m).unwrap();
+    let mut l = Library::open(t.path().join("donnees"), m.clone());
+    let titres = ["J'irai où tu iras", "Óró Sé Do Bheatha Bhaile", "Álomkeringő", "ガラスのベッド", "四川省（PSバージョン）", "Sarà perché ti amo"];
+    let songs: Vec<Song> = titres.iter().enumerate().map(|(i, x)| Song { id: format!("yt{i}"), title: x.to_string(), artist: "Céline".into(), dur: 200 + 20 * i as i64, ..Default::default() }).collect();
+    l.create("Liste", &songs);
+    let mut telecharges = 0;
+    for tour in 0..20 {
+        for s in l.missing(&songs) {
+            telecharges += 1;
+            let tmp = melodyx::library::hidden_name(&m, "m4a");
+            std::fs::write(&tmp, s.id.as_bytes()).unwrap();
+            l.store(LocalTrack { id: s.id.clone(), file_name: s.file_name("m4a"), title: s.title.clone(), artist: s.artist.clone(), duration_sec: s.dur, added_at: 1, ..Default::default() }, &tmp).unwrap();
+        }
+        // Un tour sur deux, le disque rend les noms décomposés (ce que fait HFS+)
+        if tour % 2 == 0 {
+            for e in std::fs::read_dir(&m).unwrap().flatten() {
+                let n: String = e.file_name().to_string_lossy().nfd().collect();
+                if e.file_name().to_string_lossy() != n { std::fs::rename(e.path(), m.join(".x")).unwrap(); std::fs::rename(m.join(".x"), m.join(n)).unwrap(); }
+            }
+        }
+        l.scan();
+        if tour == 10 { l = Library::open(t.path().join("donnees"), m.clone()); }
+    }
+    assert_eq!(telecharges, titres.len(), "chaque titre une seule fois");
+    assert_eq!((l.tracks.len(), std::fs::read_dir(&m).unwrap().count()), (titres.len(), titres.len()));
+    assert!(l.tracks.iter().all(|t| t.id.starts_with("yt")), "liens YouTube gardés");
+}
+
+#[test]
+fn coupe_circuit() {
+    use melodyx::downloads::Downloads;
+    let t = tempfile::tempdir().unwrap();
+    let f = t.path().join("telecharges-24h.json");
+    assert!(!Downloads::runaway(&f, "a", 1000));
+    Downloads::note_done(&f, "a", 1000);
+    assert!(!Downloads::runaway(&f, "a", 2000));
+    Downloads::note_done(&f, "a", 2000);
+    assert!(Downloads::runaway(&f, "a", 3000) && !Downloads::runaway(&f, "b", 3000));
+    assert!(!Downloads::runaway(&f, "a", 86_400_000 + 2500), "le lendemain, de nouveau possible");
+}

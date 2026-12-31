@@ -295,6 +295,7 @@ impl Core {
                         let mut lib = c2.lib.lock().unwrap();
                         let new = lib.store(t, &tmp).map_err(|e| format!("Fichier non enregistré : {e}"))?;
                         if new { lib.relink_local_copies(&song.id) }
+                        Downloads::note_done(&c2.done_file(), &song.id, now_ms());
                         Ok(())
                     });
                     match r {
@@ -522,7 +523,20 @@ impl Core {
             // Déjà là sous un autre identifiant (reçu d'un autre appareil) : pas de second téléchargement
             (lib.missing(&songs), have)
         };
-        self.downloads.enqueue(songs, None, &have)
+        self.downloads.enqueue(self.without_runaways(songs), None, &have)
+    }
+
+    fn done_file(&self) -> PathBuf { self.data_dir.join("telecharges-24h.json") }
+
+    /// Demandes automatiques : sans les titres déjà téléchargés 2 fois en 24 h (voir [`Downloads::runaway`]).
+    fn without_runaways(&self, mut songs: Vec<Song>) -> Vec<Song> {
+        let (file, now) = (self.done_file(), now_ms());
+        songs.retain(|s| {
+            let stop = Downloads::runaway(&file, &s.id, now);
+            if stop { self.note(format!("« {} » déjà téléchargé 2 fois aujourd'hui : pas redemandé tout seul", s.title)) }
+            !stop
+        });
+        songs
     }
 
     pub fn enqueue(&self, songs: Vec<Song>) -> usize { self.enqueue_for(songs, None) }
@@ -728,7 +742,7 @@ impl SyncHost for HostRef {
         if songs.len() < total { self.0.sync_soon() }
         demandes().lock().unwrap().extend(songs.iter().map(|s| s.id.clone()));
         self.0.downloads.retry_requested(&songs.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), now_ms());
-        self.0.enqueue(songs);
+        self.0.enqueue(self.0.without_runaways(songs));
     }
     fn log(&self, line: String) { self.0.note(line) }
     fn alert(&self) -> serde_json::Value { self.0.alert() }

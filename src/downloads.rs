@@ -143,6 +143,21 @@ impl Downloads {
         Some(j.song.clone())
     }
 
+    /// Coupe-circuit : au plus 2 téléchargements réussis du même titre par 24 h sans que personne ne le demande. Si un titre
+    /// semble encore absent après ça, le retélécharger ne sert à rien : fin décembre 2026, un disque aux noms écrits autrement
+    /// avait donné 40 copies de chaque morceau.
+    pub fn runaway(file: &Path, id: &str, now: i64) -> bool {
+        read_done(file).get(id).is_some_and(|v| v.iter().filter(|t| now - **t < DAY_MS).count() >= 2)
+    }
+
+    /// Note un téléchargement réussi (gardé sur disque : relancer l'appli ne remet pas le compteur à zéro).
+    pub fn note_done(file: &Path, id: &str, now: i64) {
+        let mut m = read_done(file);
+        m.entry(id.to_string()).or_default().push(now);
+        m.retain(|_, v| { v.retain(|t| now - *t < DAY_MS); !v.is_empty() });
+        let _ = std::fs::write(file, serde_json::to_vec(&m).unwrap_or_default());
+    }
+
     pub fn finished(&self, id: &str, result: Result<(), String>) {
         *self.running.lock().unwrap() -= 1;
         match result {
@@ -309,6 +324,12 @@ pub fn lossy_lines(r: impl std::io::Read) -> impl Iterator<Item = String> {
 }
 
 /// Refus de YouTube pour limite d'âge (et non vérification « robot »).
+const DAY_MS: i64 = 86_400_000;
+
+fn read_done(file: &Path) -> std::collections::HashMap<String, Vec<i64>> {
+    std::fs::read(file).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default()
+}
+
 /// Échec qui disparaît d'habitude avec la dernière version de yt-dlp.
 pub fn looks_outdated(err: &str) -> bool {
     let e = err.to_lowercase();
