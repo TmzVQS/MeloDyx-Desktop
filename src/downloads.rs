@@ -177,6 +177,15 @@ impl Downloads {
 
     /// Télécharge un morceau dans `music_dir`. Renvoie la fiche du fichier créé.
     pub fn run(&self, tools: &Tools, song: &Song, format: Format, music_dir: &Path, work_root: &Path) -> Result<LocalTrack, String> {
+        let (t, tmp) = self.fetch(tools, song, format, music_dir, work_root)?;
+        std::fs::rename(&tmp, music_dir.join(&t.file_name)).map_err(|e| e.to_string())?;
+        Ok(t)
+    }
+
+    /// Télécharge un morceau : sa fiche, et le fichier complet sous un nom caché dans `music_dir`. La bibliothèque le range
+    /// ensuite elle-même ([`crate::library::Library::store`]) : avant, il entrait dans le dossier avant d'avoir sa fiche, et la
+    /// vérification du dossier (toutes les minutes) pouvait l'ajouter comme un inconnu sans lien YouTube.
+    pub fn fetch(&self, tools: &Tools, song: &Song, format: Format, music_dir: &Path, work_root: &Path) -> Result<(LocalTrack, PathBuf), String> {
         let id = song.youtube_id().ok_or("pas de lien YouTube")?.to_string();
         let work = work_root.join(&id);
         let attempt = |source: &str| -> Result<(Option<PathBuf>, i64, String), String> {
@@ -261,32 +270,34 @@ impl Downloads {
         let src = out_path.filter(|p| p.exists())
             .or_else(|| std::fs::read_dir(&work).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == format.ext())))
             .ok_or("fichier introuvable après le téléchargement")?;
-        let mut name = song.file_name(format.ext());
-        if music_dir.join(&name).exists() {
-            let stem = name.trim_end_matches(&format!(".{}", format.ext())).to_string();
-            name = (2..).map(|k| format!("{stem} ({k}).{}", format.ext())).find(|n| !music_dir.join(n).exists()).unwrap();
+        let tags = crate::library::read_tags(&src);
+        // Coupé en route : refusé, plutôt qu'un morceau qui s'arrête au milieu
+        if song.dur > 20 && tags.duration_sec > 0 && tags.duration_sec * 10 < song.dur * 6 {
+            let _ = std::fs::remove_dir_all(&work);
+            return Err(format!("fichier incomplet ({} s au lieu de {} s)", tags.duration_sec, song.dur));
         }
-        let dest = music_dir.join(&name);
-        if std::fs::rename(&src, &dest).is_err() {
-            std::fs::copy(&src, &dest).map_err(|e| e.to_string())?;
+        let gain = tools.loudness(&src).map(|lufs| (-14.0 - lufs).clamp(-12.0, 9.0));
+        let name = song.file_name(format.ext());
+        let dest = crate::library::hidden_name(music_dir, format.ext());
+        if std::fs::rename(&src, &dest).is_err() && let Err(e) = std::fs::copy(&src, &dest) {
+            let _ = std::fs::remove_file(&dest);
+            return Err(e.to_string());
         }
         let _ = std::fs::remove_dir_all(&work);
-        let tags = crate::library::read_tags(&dest);
-        let gain = tools.loudness(&dest).map(|lufs| (-14.0 - lufs).clamp(-12.0, 9.0));
-        Ok(LocalTrack {
+        Ok((LocalTrack {
             id: id.clone(), file_name: name, title: if song.title.is_empty() { tags.title } else { song.title.clone() },
             artist: if song.artist.is_empty() { tags.artist } else { song.artist.clone() },
             album: if !song.album.is_empty() { song.album.clone() } else if !album.is_empty() { album } else { tags.album },
             year: if year > 0 { year } else { tags.year }, duration_sec: if tags.duration_sec > 0 { tags.duration_sec } else { song.dur },
             size_bytes: tags.size_bytes, added_at: now_ms(), bitrate_kbps: tags.bitrate_kbps, thumbnail_url: song.thumb.clone(),
             album_id: song.album_id.clone(), artist_id: song.artist_id.clone(), gain_db: gain, ..Default::default()
-        })
+        }, dest))
     }
 }
 
 /// Lignes d'une sortie de programme, même si un octet n'est pas de l'UTF-8 : la lecture ne s'arrête jamais
 /// en route (sinon le programme, plus lu, peut rester bloqué, et son message d'erreur est perdu).
-fn lossy_lines(r: impl std::io::Read) -> impl Iterator<Item = String> {
+pub fn lossy_lines(r: impl std::io::Read) -> impl Iterator<Item = String> {
     let mut r = std::io::BufReader::new(r);
     std::iter::from_fn(move || {
         let mut buf = Vec::new();
@@ -359,7 +370,7 @@ mod tests {
         *d.cookies_browser.lock().unwrap() = "brave".into();
         d.enqueue(vec![song("ddddddddddd")], None, &have);
         let x = d.take_next(1).unwrap();
-        d.finished(&x.id, Err("could not find brave cookies database in \"/Users/gls/Library/Application Support/BraveSoftware/Brave-Browser\"".into()));
+        d.finished(&x.id, Err("could not find brave cookies database in \"/Users/moi/Library/Application Support/BraveSoftware/Brave-Browser\"".into()));
         assert!(d.blocked().is_none() && d.snapshot()[0].state == JobState::Waiting);
         assert!(d.cookies_browser.lock().unwrap().is_empty() && d.cookie_error.lock().unwrap().is_some());
         assert!(d.take_next(1).is_some(), "repart sans cookies");

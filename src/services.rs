@@ -9,7 +9,7 @@ use std::path::Path;
 const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
 
 fn get(url: &str) -> anyhow::Result<String> {
-    let mut r = ureq::get(url).header("User-Agent", BROWSER_UA).call()?;
+    let mut r = youtube::AGENT.get(url).header("User-Agent", BROWSER_UA).call()?;
     Ok(r.body_mut().with_config().limit(32 << 20).read_to_string()?)
 }
 
@@ -96,9 +96,22 @@ pub fn source_of(link: &str) -> Option<&'static str> {
     else { None }
 }
 
+/// Le lien sans ce qui change d'un partage à l'autre (« ?si=… », « /intl-fr/ », « / » final) ; le titre d'un album Apple
+/// Music (« ?i=… ») est gardé. Le même lien partagé deux fois donnait deux playlists.
+pub fn source_key(link: &str) -> String {
+    let t = link.trim();
+    if source_of(t).is_none() { return t.to_string() }
+    let t = t.split('#').next().unwrap_or(t);
+    let (base, query) = t.split_once('?').unwrap_or((t, ""));
+    let base = regex::Regex::new(r"(?i)^(https?://[^/]+)/intl-[a-z-]+/").unwrap().replace(base, "$1/").into_owned();
+    let base = base.trim_end_matches('/');
+    match query.split('&').find(|q| q.starts_with("i=")) { Some(q) => format!("{base}?{q}"), None => base.to_string() }
+}
+
+/// L'adresse d'arrivée d'un lien court (spotify.link, link.deezer.com…).
 fn final_url(url: &str) -> String {
-    ureq::get(url).header("User-Agent", BROWSER_UA).call().ok()
-        .and_then(|r| r.headers().get("location").and_then(|v| v.to_str().ok()).map(String::from)).unwrap_or_else(|| url.to_string())
+    use ureq::ResponseExt;
+    youtube::AGENT.get(url.trim()).header("User-Agent", BROWSER_UA).call().ok().map(|r| r.get_uri().to_string()).unwrap_or_else(|| url.trim().to_string())
 }
 
 fn kind_and_id(url: &str) -> Option<(String, String)> {

@@ -58,16 +58,18 @@ fn survol(h: &mut Harness<'_, melodyx::ui::App>, images: usize) -> Mesure {
 #[ignore]
 fn fluidite_barre_laterale() {
     let home = tempfile::tempdir().unwrap();
-    let data = home.path().join("melodyx");
     // Avant de changer HOME : le dossier de données réel de MeloDyx (Linux, Mac ou Windows)
     let src = std::env::var("MELO_DONNEES").map(std::path::PathBuf::from).ok()
         .or_else(|| directories::ProjectDirs::from("io.github", "tmzvqs", "MeloDyx").map(|d| d.data_dir().to_path_buf()))
         .unwrap_or_default();
-    if src.join("donnees/library.json").exists() { copie(&src, &data) } else { fictive(&data) }
+    let vraies = src.join("donnees/library.json").exists() && std::env::var("MELO_FICTIF").is_err();
     unsafe {
         std::env::set_var("HOME", home.path()); std::env::set_var("XDG_DATA_HOME", home.path()); std::env::set_var("APPDATA", home.path());
         std::env::set_var("MELO_NO_MEDIA", "1");
     }
+    // Après avoir changé HOME : c'est là que l'appli lit ses données (avant, la copie allait ailleurs sur Mac : 0 morceau mesuré)
+    let data = directories::ProjectDirs::from("io.github", "tmzvqs", "MeloDyx").unwrap().data_dir().to_path_buf();
+    if vraies { copie(&src, &data) } else { fictive(&data) }
     let core = melodyx::core::Core::open();
     { let lib = core.lib.lock().unwrap(); println!("{} morceaux, {} playlists", lib.tracks.len(), lib.playlists.len()); }
     core.settings.lock().unwrap().volume = 0.0;

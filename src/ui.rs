@@ -12,8 +12,13 @@ use std::sync::{Arc, Mutex};
 
 use crate::theme::{self, accent, ic};
 
+#[path = "now.rs"]
+mod now;
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum Page {
+    /// Page « En lecture » : grande pochette et commandes à gauche ; à suivre, paroles ou similaires à droite.
+    NowPlaying,
     Home, Search, Songs, Albums, Artists, Playlists, Playlist(String), Album(String), Artist(String), OnlinePlaylist(String),
     Browse(String, Option<String>, String), LocalAlbum(String), LocalArtist(String), Downloads, Devices, Settings, Recap, Trash, Duplicates,
 }
@@ -21,13 +26,11 @@ pub enum Page {
 /// Résultats chargés en arrière-plan.
 #[derive(Default)]
 struct Cache {
-    pages: HashMap<String, Result<OnlinePage, String>>,
+    pages: HashMap<String, Result<Arc<OnlinePage>, String>>,
     search: HashMap<String, Result<(Vec<Item>, Option<String>), String>>,
     suggestions: Vec<String>,
     lyrics: HashMap<String, Option<services::Lyrics>>,
     streams: HashMap<String, Result<PathBuf, String>>,
-    covers: HashMap<String, Option<Vec<u8>>>,
-    included: HashSet<String>,
 }
 
 pub struct App {
@@ -39,6 +42,29 @@ pub struct App {
     history: Vec<Page>,
     cache: Arc<Mutex<Cache>>,
     loading: HashSet<String>,
+    /// Titres en ligne demandés d'avance (le suivant de la file) et dernier élément de la file préparé.
+    ahead: HashSet<String>,
+    ahead_key: u64,
+    /// Élément de la file dont on attend le fichier (0 = aucun), et titres en échec d'affilée.
+    waiting_key: u64,
+    waiting_index: usize,
+    fails: u32,
+    /// Radio demandée : elle démarre (ou complète la file derrière son premier titre) dès que la liste arrive.
+    radio: Option<Radio>,
+    /// Vidéo d'un lien collé, dont on attend le titre et l'artiste.
+    open_video: Option<String>,
+    covers: crate::covers::Covers,
+    /// Onglet de la page « En lecture » : 0 à suivre, 1 paroles, 2 similaires.
+    now_tab: usize,
+    /// Couleur moyenne de la pochette en cours (fond de la page « En lecture »).
+    now_color: Option<Color32>,
+    /// Suppression à confirmer.
+    confirm: Option<Confirm>,
+    /// Dernière ligne choisie (⇧ clic choisit jusqu'à elle).
+    anchor: Option<String>,
+    /// Suggestions : demandées quand la frappe s'arrête un instant, seule la dernière demande compte.
+    sugg_due: Option<std::time::Instant>,
+    sugg_seq: Arc<std::sync::atomic::AtomicU64>,
     query: String,
     submitted: String,
     filter: youtube::Filter,
@@ -55,6 +81,9 @@ pub struct App {
     rename_focused: bool,
     recap_period: usize,
     dups: Option<Vec<Vec<crate::model::LocalTrack>>>,
+    /// Copies en trop, comptées à part pour la barre latérale (version de la bibliothèque comptée, nombre).
+    dup_count: Arc<std::sync::Mutex<(u64, usize)>>,
+    dup_busy: Arc<std::sync::atomic::AtomicBool>,
     status: String,
     selected: HashSet<String>,
     edit: Option<(String, TrackEdit)>,
@@ -116,6 +145,8 @@ struct LibViews {
     group: Option<((u64, Option<String>, Option<String>), Arc<(Vec<LocalTrack>, Vec<Song>)>)>,
     /// Page d'un artiste en ligne : ses morceaux déjà sur l'ordinateur.
     mine: Option<((u64, String), Arc<Vec<Song>>)>,
+    /// Page d'un album en ligne : ses titres absents de l'ordinateur.
+    missing: Option<((u64, String), Arc<Vec<Song>>)>,
     /// Nombre d'écoutes par morceau (colonne « Lectures »).
     plays: Option<(u64, Arc<HashMap<String, usize>>)>,
     /// Playlists de la barre latérale : id, nom, intelligente, favoris, premier titre (pour la pochette).
@@ -126,6 +157,37 @@ struct LibViews {
 
 type SidebarLists = Vec<(String, String, bool, bool, Option<Song>)>;
 type HomeLists = (Vec<Song>, Vec<Song>, Vec<Song>, Vec<(String, String, Vec<Song>)>);
+
+struct Radio { key: String, video: Option<String>, list: Option<String>, first: Option<Song> }
+
+struct Confirm { title: String, text: String, button: &'static str, act: Act }
+enum Act { Delete(HashSet<String>), EmptyTrash, ClearHistory, KeepBest }
+
+/// Message de yt-dlp (en anglais, technique) dit simplement.
+pub fn friendly(e: &str) -> String {
+    let l = e.to_lowercase();
+    let has = |w: &[&str]| w.iter().any(|x| l.contains(x));
+    if crate::downloads::is_bot_check(e) { "YouTube demande une vérification (page Téléchargements)".into() }
+    else if crate::downloads::is_age_restricted(e) { "Titre soumis à une limite d'âge".into() }
+    else if has(&["private video"]) { "Vidéo privée".into() }
+    else if has(&["not available", "unavailable", "removed", "terminated"]) { "Titre indisponible sur YouTube".into() }
+    else if has(&["getaddrinfo", "resolve", "timed out", "network", "connection", "nodename"]) { "Pas de connexion à YouTube".into() }
+    else { e.trim_start_matches("[youtube] ").to_string() }
+}
+
+/// Formats que le lecteur ne sait pas ouvrir, décodés d'abord en WAV.
+fn needs_wav(p: &std::path::Path) -> bool {
+    p.extension().is_some_and(|e| ["opus", "ogg", "webm"].contains(&e.to_string_lossy().to_lowercase().as_str()))
+}
+
+/// Pochette prête, ou un simple aplat le temps qu'elle arrive (avant : un grand cercle tournait à la place de chacune).
+fn paint_cover(ui: &Ui, rect: egui::Rect, c: crate::covers::Cover, rounding: f32) -> Option<Color32> {
+    let r = egui::CornerRadius::same(rounding.min(250.0) as u8);
+    match c {
+        crate::covers::Cover::Ready(id, color) => { egui::Image::new((id, rect.size())).corner_radius(r).paint_at(ui, rect); Some(color) }
+        _ => { ui.painter().rect_filled(rect, r, theme::weak(ui).gamma_multiply(0.14)); None }
+    }
+}
 
 impl App {
     pub fn new(cc: &eframe::CreationContext, core: Arc<Core>) -> App {
@@ -155,10 +217,11 @@ impl App {
         let (start, play_on_start) = { let s = core.settings.lock().unwrap(); (match s.start_tab.as_str() { "home" => Page::Home, "search" => Page::Search, "playlists" => Page::Playlists, "albums" => Page::Albums, _ => Page::Songs }, s.play_on_start) };
         let mut app = App {
             maj_plus_tard: false,
-            core, player, page: start, history: vec![], cache: Default::default(), loading: HashSet::new(), query: String::new(),
+            core, player, page: start, history: vec![], cache: Default::default(), loading: HashSet::new(), ahead: HashSet::new(), ahead_key: 0, waiting_key: 0, waiting_index: 0, fails: 0, radio: None, open_video: None,
+            covers: crate::covers::Covers::new(&cc.egui_ctx), now_tab: 0, now_color: None, confirm: None, anchor: None, sugg_due: None, sugg_seq: Default::default(), query: String::new(),
             submitted: String::new(), filter: youtube::Filter::Songs, lib_filter: String::new(), side: Side::None, pending_load: None,
             pairing: None, pair_input: String::new(), import_link: String::new(), import_text: String::new(), import_name: String::new(),
-            new_name: String::new(), rename: None, rename_focused: false, recap_period: 1, dups: None, status: String::new(), selected: HashSet::new(), edit: None,
+            new_name: String::new(), rename: None, rename_focused: false, recap_period: 1, dups: None, dup_count: Default::default(), dup_busy: Default::default(), status: String::new(), selected: HashSet::new(), edit: None,
             media: Default::default(), sort: (SortBy::Added, false), settings_tab: 0, robot_video: String::new(), robot_browser: String::new(), show_shortcuts: false, outputs: vec![], outputs_rx: None, outputs_loaded: false, title_shown: String::new(),
             focus_search: false, settings_dirty: false, maj_check: Default::default(), views: Default::default(), content_rect: egui::Rect::NOTHING, artist_sel: None, lyrics_follow: (String::new(), None), lyrics_user_at: None,
         };
@@ -166,18 +229,27 @@ impl App {
         app
     }
 
+    /// Au lancement : l'accueil de YouTube Music est demandé tout de suite, il est prêt quand on ouvre la page.
+    pub fn warm_up(&mut self) { let _ = self.fetch_page("home", || youtube::page("FEmusic_home", None)); }
+
     fn go(&mut self, p: Page) {
-        if self.page != p { self.history.push(std::mem::replace(&mut self.page, p)); }
+        if self.page != p {
+            // Pages en échec (pas de réseau au lancement…) oubliées : elles sont redemandées en y revenant
+            let loading = &mut self.loading;
+            self.cache.lock().unwrap().pages.retain(|k, r| { if r.is_err() { loading.remove(k); } r.is_ok() });
+            self.selected.clear();
+            self.history.push(std::mem::replace(&mut self.page, p));
+        }
     }
 
     // ───────────── Chargements en arrière-plan ─────────────
 
-    fn fetch_page(&mut self, key: &str, f: impl FnOnce() -> anyhow::Result<OnlinePage> + Send + 'static) -> Option<Result<OnlinePage, String>> {
+    fn fetch_page(&mut self, key: &str, f: impl FnOnce() -> anyhow::Result<OnlinePage> + Send + 'static) -> Option<Result<Arc<OnlinePage>, String>> {
         if let Some(r) = self.cache.lock().unwrap().pages.get(key) { return Some(r.clone()) }
         if self.loading.insert(key.to_string()) {
             let (cache, core, key) = (self.cache.clone(), self.core.clone(), key.to_string());
             std::thread::spawn(move || {
-                let r = f().map_err(|e| e.to_string());
+                let r = f().map(Arc::new).map_err(|e| e.to_string());
                 cache.lock().unwrap().pages.insert(key, r);
                 core.repaint();
             });
@@ -190,6 +262,8 @@ impl App {
     fn play(&mut self, songs: Vec<Song>, start: usize, shuffled: bool) {
         if songs.is_empty() { return }
         self.player.set_queue(songs, start, shuffled);
+        self.radio = None;
+        self.waiting_key = 0;
         self.pending_load = Some((self.player.index, true, 0.0));
     }
 
@@ -203,6 +277,8 @@ impl App {
             match c.streams.get(&id) {
                 Some(Ok(p)) => return Some(Ok(p.clone())),
                 // Échec : montré une fois, puis oublié pour que le prochain essai relance vraiment
+                // (échec d'une préparation à l'avance : personne n'attendait, on relance sans rien montrer)
+                Some(Err(_)) if self.ahead.remove(&id) => { c.streams.remove(&id); self.loading.remove(&format!("stream:{id}")); }
                 Some(Err(_)) => { let r = c.streams.remove(&id); self.loading.remove(&format!("stream:{id}")); return r }
                 None => {}
             }
@@ -214,17 +290,34 @@ impl App {
                 let _ = std::fs::create_dir_all(&dir);
                 let out = dir.join(format!("{id}.m4a"));
                 let fetch = || -> Result<PathBuf, String> {
-                    let st = crate::tools::command(core.tools.ytdlp())
-                        .arg(format!("https://music.youtube.com/watch?v={id}")).args(["--no-playlist", "-f", "bestaudio[ext=m4a]/bestaudio", "-x", "--audio-format", "m4a"])
+                    let t0 = std::time::Instant::now();
+                    let mut child = crate::tools::command(core.tools.ytdlp())
+                        .arg(format!("https://music.youtube.com/watch?v={id}")).args(["--no-playlist", "-f", "bestaudio[ext=m4a]/bestaudio", "-x", "--audio-format", "m4a", "--newline", "--no-progress"])
                         .arg("--ffmpeg-location").arg(&core.tools.dir).arg("--js-runtimes").arg(format!("deno:{}", core.tools.deno().display())).args(core.tools.pot_args())
                         .args(core.downloads.cookie_args()).arg("-v")
-                        .arg("-o").arg(dir.join(format!("{id}.%(ext)s"))).output();
-                    if let Ok(o) = &st { let _ = std::fs::write(core.data_dir.join("telechargements").join("journal-ecoute.txt"), &o.stderr); }
-                    match st {
-                        Ok(_) if out.exists() => Ok(out.clone()),
-                        Ok(o) => Err(String::from_utf8_lossy(&o.stderr).lines().filter(|l| l.contains("ERROR")).last().unwrap_or("Lecture impossible").replace("ERROR: ", "")),
-                        Err(e) => Err(e.to_string()),
-                    }
+                        .arg("-o").arg(dir.join(format!("{id}.partiel.%(ext)s")))
+                        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+                        .spawn().map_err(|e| e.to_string())?;
+                    // Journal : chaque étape avec son heure depuis le clic, pour voir où passe le temps
+                    let log = std::sync::Mutex::new((String::new(), None::<String>));
+                    let note = |l: String| {
+                        let mut g = log.lock().unwrap();
+                        g.0.push_str(&format!("{:6.2}  {l}\n", t0.elapsed().as_secs_f32()));
+                        if l.contains("ERROR") { g.1 = Some(l.replace("ERROR: ", "")) }
+                    };
+                    let (so, se) = (child.stdout.take(), child.stderr.take());
+                    std::thread::scope(|s| {
+                        s.spawn(|| so.into_iter().flat_map(crate::downloads::lossy_lines).for_each(&note));
+                        se.into_iter().flat_map(crate::downloads::lossy_lines).for_each(&note);
+                    });
+                    // Mis à son nom seulement une fois complet : coupé en route, il passait pour prêt et s'arrêtait au milieu
+                    let ok = child.wait().is_ok_and(|s| s.success());
+                    let part = dir.join(format!("{id}.partiel.m4a"));
+                    if ok { let _ = std::fs::rename(&part, &out); } else { let _ = std::fs::remove_file(&part); }
+                    note(format!("[MeloDyx] prêt en {:.1} s", t0.elapsed().as_secs_f32()));
+                    let (text, err) = log.into_inner().unwrap();
+                    let _ = std::fs::write(core.data_dir.join("telechargements").join("journal-ecoute.txt"), text);
+                    if out.exists() { Ok(out.clone()) } else { Err(err.unwrap_or("Lecture impossible".into())) }
                 };
                 let r = if out.exists() { Ok(out.clone()) } else if !core.tools.ready() { Err("Outils de téléchargement en cours d'installation…".to_string()) } else {
                     match fetch() {
@@ -249,7 +342,7 @@ impl App {
     fn decoded(&mut self, src: &std::path::Path) -> Option<Result<PathBuf, String>> {
         use sha2::Digest;
         let dir = self.core.data_dir.join("ecoute");
-        let tag = hex::encode(&sha2::Sha256::digest(src.to_string_lossy().as_bytes())[..8]);
+        let tag = hex::encode(&sha2::Sha256::digest(format!("{}|{}", src.display(), std::fs::metadata(src).map(|m| m.len()).unwrap_or(0)).as_bytes())[..8]);
         let wav = dir.join(format!("{tag}.wav"));
         let key = format!("wav:{tag}");
         if let Some(r) = self.cache.lock().unwrap().streams.get(&key) {
@@ -275,8 +368,27 @@ impl App {
         None
     }
 
+    /// Pendant la lecture, prépare le titre suivant de la file (téléchargement ou décodage) : il s'enchaîne sans attente.
+    fn prepare_next(&mut self) {
+        if !self.player.playing || self.pending_load.is_some() { return }
+        let Some((key, song)) = self.player.up_next().first().map(|q| (q.key, q.song.clone())) else { return };
+        if self.ahead_key == key { return }
+        // YouTube demande une vérification, ou outils pas encore installés : pas de demande que personne n'attend
+        if self.core.downloads.blocked().is_some() || !self.core.tools.ready() { return }
+        self.ahead_key = key;
+        match self.resolve(&song) {
+            None => if let Some(id) = song.youtube_id() { self.ahead.insert(id.to_string()); },
+            Some(Ok(p)) => if needs_wav(&p) { let _ = self.decoded(&p); },
+            Some(Err(_)) => {}
+        }
+    }
+
     fn drive_player(&mut self) {
-        if let Some(i) = self.player.tick() { self.pending_load = Some((i, true, 0.0)) }
+        self.prepare_next();
+        self.drive_radio();
+        // Fin naturelle (ou début du fondu) : l'ancien morceau finit de jouer pendant que le suivant se prépare
+        let natural = self.player.tick();
+        if let Some(i) = natural { self.pending_load = Some((i, true, 0.0)) }
         if let Some(s) = self.player.listen_to_record.take() { self.core.lib.lock().unwrap().record_listen(&s) }
         if self.player.ended && self.core.settings.lock().unwrap().autoplay {
             self.player.ended = false;
@@ -284,79 +396,149 @@ impl App {
                 let key = format!("radio:{id}");
                 if let Some(Ok(p)) = self.fetch_page(&key, move || Ok(OnlinePage { songs: youtube::next(Some(&id), None)?.0, ..Default::default() })) {
                     let recent: HashSet<String> = self.player.queue.iter().map(|q| q.song.id.clone()).collect();
-                    let fresh: Vec<Song> = p.songs.into_iter().filter(|s| !recent.contains(&s.id)).take(10).collect();
+                    let fresh: Vec<Song> = p.songs.iter().filter(|s| !recent.contains(&s.id)).take(10).cloned().collect();
                     if !fresh.is_empty() { self.player.add_to_queue(fresh, true); self.pending_load = Some((self.player.index + 1, true, 0.0)) }
                 } else { self.player.ended = true }
             }
         }
-        if let Some((i, autoplay, at)) = self.pending_load.clone() {
-            let Some(song) = self.player.queue.get(i).map(|q| q.song.clone()) else { self.pending_load = None; return };
+        if let Some((mut i, autoplay, at)) = self.pending_load.clone() {
+            // File modifiée pendant qu'on attend ce titre (un autre retiré ou déplacé avant lui) : on suit le titre, pas sa place
+            if self.player.loading && self.waiting_key != 0 && i == self.waiting_index && self.player.current().is_some_and(|q| q.key == self.waiting_key) { i = self.player.index }
+            self.waiting_index = i;
+            self.pending_load = Some((i, autoplay, at));
+            let Some((key, song)) = self.player.queue.get(i).map(|q| (q.key, q.song.clone())) else { self.pending_load = None; self.player.loading = false; return };
             self.player.index = i;
             match self.resolve(&song) {
-                None => self.player.loading = true,
+                None => self.wait_for(key, at, autoplay, natural.is_some()),
                 Some(Ok(path)) => {
                     // Opus/Ogg/WebM : le lecteur ne sait pas les ouvrir, décodés en WAV en arrière-plan (sans figer la fenêtre)
-                    let path = if ["opus", "ogg", "webm"].contains(&path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default().as_str()) {
+                    let path = if needs_wav(&path) {
                         match self.decoded(&path) {
-                            None => { self.player.loading = true; return }
-                            Some(Err(e)) => { self.pending_load = None; self.player.loading = false; self.player.error = Some(e); return }
+                            None => { self.wait_for(key, at, autoplay, natural.is_some()); return }
+                            Some(Err(e)) => { self.load_failed(e, autoplay); return }
                             Some(Ok(wav)) => wav,
                         }
                     } else { path };
                     self.pending_load = None;
-                    let gain = if self.core.settings.lock().unwrap().normalize { self.core.lib.lock().unwrap().track(&song.id).and_then(|t| t.gain_db).unwrap_or(0.0) } else { 0.0 };
+                    self.waiting_key = 0;
+                    let gain = if self.core.settings.lock().unwrap().normalize { self.core.lib.lock().unwrap().find_song(&song).and_then(|t| t.gain_db).unwrap_or(0.0) } else { 0.0 };
                     self.player.load(i, &path, gain, at, autoplay);
+                    match self.player.error.clone() {
+                        Some(e) if !self.player.no_output() => {
+                            // Copie d'écoute abîmée : effacée, sinon ce titre ne se lirait plus jamais
+                            if path.starts_with(self.core.data_dir.join("ecoute")) {
+                                let _ = std::fs::remove_file(&path);
+                                self.cache.lock().unwrap().streams.retain(|_, r| r.as_ref().is_ok_and(|p| *p != path));
+                                self.loading.retain(|k| !k.starts_with("stream:") && !k.starts_with("wav:"));
+                            }
+                            self.load_failed(e, autoplay)
+                        }
+                        _ => self.fails = 0,
+                    }
                 }
-                Some(Err(e)) => { self.pending_load = None; self.player.loading = false; self.player.error = Some(e) }
+                Some(Err(e)) => self.load_failed(e, autoplay),
             }
+        }
+    }
+
+    fn wait_for(&mut self, key: u64, at: f64, autoplay: bool, natural: bool) {
+        if self.waiting_key != key { self.waiting_key = key; self.player.wait_for(at, autoplay, !natural) }
+    }
+
+    /// Titre impossible à lire : on le dit et on passe au suivant, mais on s'arrête après trois échecs de suite (réseau
+    /// coupé) ou si YouTube bloque l'ordinateur : avant, toute la file défilait pour rien.
+    fn load_failed(&mut self, e: String, autoplay: bool) {
+        self.pending_load = None;
+        self.waiting_key = 0;
+        self.player.stop();
+        self.player.loading = false;
+        self.fails += 1;
+        let msg = friendly(&e);
+        let next = self.player.index + 1;
+        if autoplay && self.fails < 3 && next < self.player.queue.len() && self.player.repeat != Repeat::One && !crate::downloads::is_bot_check(&e) {
+            let title = self.player.current().map(|c| c.song.title.clone()).unwrap_or_default();
+            self.core.say(format!("« {title} » passé : {msg}"));
+            self.pending_load = Some((next, true, 0.0));
+        } else {
+            self.fails = 0;
+            self.player.error = Some(msg);
+        }
+    }
+
+    /// Radio d'un titre (`first` joue tout de suite, le reste suit) ou d'un artiste (`list`).
+    fn start_radio(&mut self, first: Option<Song>, video: Option<String>, list: Option<String>) {
+        let key = format!("radio:{}", video.clone().or(list.clone()).unwrap_or_default());
+        match &first { Some(s) => self.play(vec![s.clone()], 0, false), None => self.core.say("La radio démarre…") }
+        self.radio = Some(Radio { key, video, list, first });
+    }
+
+    fn drive_radio(&mut self) {
+        // Lien vers une vidéo : ses infos d'abord (avant, le titre se lisait sans nom, et entrait ainsi dans l'historique)
+        if let Some(id) = self.open_video.clone() {
+            let v = id.clone();
+            match self.fetch_page(&format!("video:{id}"), move || Ok(OnlinePage { songs: youtube::next(Some(&v), None)?.0, ..Default::default() })) {
+                None => {}
+                Some(r) => {
+                    self.open_video = None;
+                    match r.as_ref().ok().and_then(|p| p.songs.iter().find(|s| s.id == id)) {
+                        Some(s) => self.play(vec![s.clone()], 0, false),
+                        None => {
+                            self.cache.lock().unwrap().pages.remove(&format!("video:{id}"));
+                            self.loading.remove(&format!("video:{id}"));
+                            self.core.say("Titre introuvable")
+                        }
+                    }
+                }
+            }
+        }
+        let Some(r) = self.radio.take() else { return };
+        let (v, l) = (r.video.clone(), r.list.clone());
+        match self.fetch_page(&r.key, move || Ok(OnlinePage { songs: youtube::next(v.as_deref(), l.as_deref())?.0, ..Default::default() })) {
+            None => self.radio = Some(r),
+            Some(Err(e)) => {
+                self.cache.lock().unwrap().pages.remove(&r.key);
+                self.loading.remove(&r.key);
+                self.core.say(format!("Radio indisponible : {e}"));
+            }
+            Some(Ok(p)) => match &r.first {
+                // Autre chose a été lancé entre-temps : la radio n'a plus lieu d'être
+                Some(f) => if self.player.queue.len() == 1 && self.player.current().is_some_and(|c| c.song.id == f.id) {
+                    self.player.add_to_queue(p.songs.iter().filter(|s| s.id != f.id).cloned().collect(), false)
+                },
+                None => self.play(p.songs.clone(), 0, false),
+            },
         }
     }
 
     // ───────────── Éléments communs ─────────────
 
-    /// Pochette d'un fichier : lue en arrière-plan, puis confiée une fois pour toutes au chargeur d'images.
-    fn cover_uri(&mut self, ctx: &egui::Context, t: &LocalTrack) -> Option<String> {
-        let key = t.file_name.clone();
-        let uri = format!("bytes://cover/{key}");
-        {
-            let mut c = self.cache.lock().unwrap();
-            if c.included.contains(&key) { return Some(uri) }
-            match c.covers.get_mut(&key) {
-                Some(Some(b)) => { let b = std::mem::take(b); ctx.include_bytes(uri.clone(), b); c.included.insert(key); return Some(uri) }
-                Some(None) => return None,
-                None => {}
-            }
+    /// Pochette dessinée dans `rect` : celle du fichier, sinon la vignette en ligne, sinon un dégradé.
+    /// Renvoie sa couleur moyenne quand elle est là.
+    fn cover_at(&mut self, ui: &mut Ui, rect: egui::Rect, song: &Song, rounding: f32) -> Option<Color32> {
+        use crate::covers::{Cover, Source};
+        if !ui.is_rect_visible(rect) { return None }
+        let px = rect.width() * ui.ctx().pixels_per_point();
+        let local = { let lib = self.core.lib.lock().unwrap(); lib.track(&song.id).map(|t| (t.file_name.clone(), lib.path_of(t), t.thumbnail_url.clone())) };
+        if let Some((name, path, _)) = &local {
+            let c = self.covers.get(name, || Source::File(path.clone()), px);
+            if !matches!(c, Cover::Missing) { return paint_cover(ui, rect, c, rounding) }
         }
-        if self.loading.insert(format!("cover:{key}")) {
-            let path = self.core.lib.lock().unwrap().path_of(t);
-            let (cache, core) = (self.cache.clone(), self.core.clone());
-            std::thread::spawn(move || {
-                let c = crate::library::embedded_cover(&path);
-                cache.lock().unwrap().covers.insert(key, c);
-                core.repaint();
-            });
-        }
-        None
+        let url = if !song.thumb.is_empty() { song.thumb.clone() } else { local.map(|l| l.2).unwrap_or_default() };
+        self.url_at(ui, rect, &url, rounding, ic::MUSIC_NOTE)
     }
 
-    /// Pochette dessinée dans `rect` : celle du fichier, sinon la vignette en ligne, sinon un dégradé.
-    fn cover_at(&mut self, ui: &mut Ui, rect: egui::Rect, song: &Song, rounding: f32) {
-        if !ui.is_rect_visible(rect) { return }
-        let local = self.core.lib.lock().unwrap().track(&song.id).cloned();
-        let r = egui::CornerRadius::same(rounding.min(120.0) as u8);
-        if let Some(t) = &local && let Some(uri) = self.cover_uri(&ui.ctx().clone(), t) {
-            egui::Image::new(uri).corner_radius(r).paint_at(ui, rect);
-            return;
-        }
-        let url = if !song.thumb.is_empty() { song.thumb.clone() } else { local.map(|t| t.thumbnail_url).unwrap_or_default() };
-        if url.is_empty() { theme::placeholder(ui, rect, rounding, ic::MUSIC_NOTE) } else { egui::Image::new(url).corner_radius(r).paint_at(ui, rect) }
+    fn url_at(&mut self, ui: &mut Ui, rect: egui::Rect, url: &str, rounding: f32, icon: &str) -> Option<Color32> {
+        use crate::covers::{Cover, Source};
+        if !ui.is_rect_visible(rect) { return None }
+        let c = if url.is_empty() { Cover::Missing } else { self.covers.get(url, || Source::Url(url.to_string()), rect.width() * ui.ctx().pixels_per_point()) };
+        if matches!(c, Cover::Missing) { theme::placeholder(ui, rect, rounding, icon); return None }
+        paint_cover(ui, rect, c, rounding)
     }
 
     fn art_at(&mut self, ui: &mut Ui, rect: egui::Rect, art: &Art, rounding: f32) {
         match art {
-            Art::Song(s) => self.cover_at(ui, rect, s, rounding),
-            Art::Url(u) if !u.is_empty() => egui::Image::new(u.clone()).corner_radius(egui::CornerRadius::same(rounding.min(120.0) as u8)).paint_at(ui, rect),
-            Art::Url(_) => theme::placeholder(ui, rect, rounding, ic::MUSIC_NOTES),
+            Art::Song(s) => { self.cover_at(ui, rect, s, rounding); }
+            Art::Url(u) => { self.url_at(ui, rect, u, rounding, ic::MUSIC_NOTES); }
             Art::Icon(i) => theme::placeholder(ui, rect, rounding, i),
             Art::Name(n) => theme::initials(ui, rect, n),
         }
@@ -495,18 +677,13 @@ impl App {
                 if let Some(from) = resp.dnd_release_payload::<usize>() && *from != i { moved = Some((*from, i)) }
             }
             let pl = o.playlist.clone();
-            egui::Popup::menu(&menu).show(|ui| self.song_menu(ui, song, local.as_ref(), pl.as_deref()));
-            resp.context_menu(|ui| self.song_menu(ui, song, local.as_ref(), pl.as_deref()));
+            egui::Popup::menu(&menu).show(|ui| self.row_menu(ui, songs, song, local.as_ref(), pl.as_deref()));
+            resp.context_menu(|ui| self.row_menu(ui, songs, song, local.as_ref(), pl.as_deref()));
             if play_btn.is_some_and(|b| b.clicked()) || resp.double_clicked() { action = Some((i, true)) }
             else if resp.clicked() { action = Some((i, false)) }
         }
         if let Some((i, play)) = action {
-            if play { self.play(songs.to_vec(), i, false) }
-            else {
-                let id = songs[i].id.clone();
-                if !ui.input(|i| i.modifiers.command) { self.selected.clear() }
-                if !self.selected.remove(&id) { self.selected.insert(id); }
-            }
+            if play { self.play(songs.to_vec(), i, false) } else { self.pick(ui, songs, i) }
         }
         if let Some((from, to)) = moved && let Some(pid) = &o.playlist { self.core.lib.lock().unwrap().move_entry(pid, from, to) }
     }
@@ -576,8 +753,8 @@ impl App {
             if np > 0 { ui.painter().text(cell(7).right_center(), egui::Align2::RIGHT_CENTER, np.to_string(), egui::FontId::proportional(13.0), sc); }
             let _ = weak;
             let pl = o.playlist.clone();
-            egui::Popup::menu(&menu).show(|ui| self.song_menu(ui, song, local.as_ref(), pl.as_deref()));
-            resp.context_menu(|ui| self.song_menu(ui, song, local.as_ref(), pl.as_deref()));
+            egui::Popup::menu(&menu).show(|ui| self.row_menu(ui, songs, song, local.as_ref(), pl.as_deref()));
+            resp.context_menu(|ui| self.row_menu(ui, songs, song, local.as_ref(), pl.as_deref()));
             if resp.double_clicked() { action = Some((i, true)) } else if resp.clicked() { action = Some((i, false)) }
         }
         // En-tête dessiné après les lignes : il reste collé en haut quand on descend dans une longue liste, comme dans Musique
@@ -601,13 +778,71 @@ impl App {
         }
         ui.painter().hline(hr.x_range(), hr.bottom(), sep);
         if let Some((i, play)) = action {
-            if play { self.play(songs.to_vec(), i, false) }
-            else {
-                let id = songs[i].id.clone();
-                if !ui.input(|i| i.modifiers.command) { self.selected.clear() }
-                if !self.selected.remove(&id) { self.selected.insert(id); }
-            }
+            if play { self.play(songs.to_vec(), i, false) } else { self.pick(ui, songs, i) }
         }
+    }
+
+    /// Clic sur une ligne : elle seule ; ⌘ clic l'ajoute ou la retire ; ⇧ clic choisit jusqu'à la dernière cliquée.
+    fn pick(&mut self, ui: &Ui, songs: &[Song], i: usize) {
+        let m = ui.input(|i| i.modifiers);
+        let id = songs[i].id.clone();
+        if m.shift && let Some(a) = self.anchor.as_ref().and_then(|a| songs.iter().position(|s| &s.id == a)) {
+            if !m.command { self.selected.clear() }
+            self.selected.extend(songs[a.min(i)..=a.max(i)].iter().map(|s| s.id.clone()));
+            return;
+        }
+        let only = self.selected.len() == 1 && self.selected.contains(&id);
+        if !m.command { self.selected.clear(); if !only { self.selected.insert(id.clone()); } }
+        else if !self.selected.remove(&id) { self.selected.insert(id.clone()); }
+        self.anchor = Some(id);
+    }
+
+    /// Menu d'une ligne : celui du morceau, ou celui de tous les morceaux choisis si elle en fait partie.
+    fn row_menu(&mut self, ui: &mut Ui, songs: &[Song], song: &Song, local: Option<&LocalTrack>, playlist: Option<&str>) {
+        if self.selected.len() < 2 || !self.selected.contains(&song.id) { return self.song_menu(ui, song, local, playlist) }
+        let chosen: Vec<Song> = songs.iter().filter(|s| self.selected.contains(&s.id)).cloned().collect();
+        let ids: HashSet<String> = chosen.iter().map(|s| s.id.clone()).collect();
+        let item = |ui: &mut Ui, icon: &str, label: &str| ui.button(format!("{icon}  {label}")).clicked();
+        ui.label(RichText::new(format!("{} choisis", plural(chosen.len(), "morceau"))).color(theme::weak(ui)).size(11.0));
+        if item(ui, ic::PLAY, "Lire") { self.play(chosen.clone(), 0, false); ui.close() }
+        if item(ui, ic::ARROW_LINE_UP, "Lire ensuite") { self.player.play_next(chosen.clone()); ui.close() }
+        if item(ui, ic::QUEUE, "Ajouter à la file") { self.player.add_to_queue(chosen.clone(), false); ui.close() }
+        self.add_to_menu(ui, &chosen, "Nouvelle playlist");
+        let missing = self.core.lib.lock().unwrap().missing_any(&chosen);
+        ui.separator();
+        if missing.iter().any(|s| s.youtube_id().is_some()) && item(ui, ic::DOWNLOAD_SIMPLE, "Télécharger") { let n = self.core.enqueue(missing); self.core.say(format!("{n} titre(s) à télécharger")); ui.close() }
+        if let Some(pid) = playlist && item(ui, ic::MINUS_CIRCLE, "Retirer de la playlist") { self.core.lib.lock().unwrap().remove(pid, &ids); self.selected.clear(); ui.close() }
+        let here: HashSet<String> = { let lib = self.core.lib.lock().unwrap(); ids.into_iter().filter(|i| lib.has(i)).collect() };
+        if !here.is_empty() && item(ui, ic::TRASH, "Supprimer de l'ordinateur…") { self.ask_delete(here); ui.close() }
+    }
+
+    fn ask_delete(&mut self, ids: HashSet<String>) {
+        let title = if ids.len() == 1 {
+            let t = self.core.lib.lock().unwrap().display_of(ids.iter().next().unwrap()).map(|t| t.title).unwrap_or_default();
+            format!("Supprimer « {t} » ?")
+        } else { format!("Supprimer {} ?", plural(ids.len(), "morceau")) };
+        self.confirm = Some(Confirm { title, button: "Supprimer", act: Act::Delete(ids),
+            text: "Le fichier est effacé de l'ordinateur et retiré des playlists, ici et sur tes appareils jumelés.".into() });
+    }
+
+    fn add_to_menu(&mut self, ui: &mut Ui, songs: &[Song], new_name: &str) {
+        ui.menu_button(format!("{}  Ajouter à une playlist", ic::LIST_PLUS), |ui| {
+            if ui.button(format!("{}  Nouvelle playlist", ic::PLUS)).clicked() {
+                let id = self.core.lib.lock().unwrap().create(new_name, songs);
+                self.rename = Some((id, new_name.to_string()));
+                ui.close();
+            }
+            ui.separator();
+            let lists: Vec<(String, String)> = self.core.lib.lock().unwrap().playlists.iter().filter(|p| !p.is_smart()).map(|p| (p.id.clone(), p.name.clone())).collect();
+            // Beaucoup de playlists : la liste défile au lieu de sortir de l'écran
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| for (id, name) in lists {
+                if ui.button(&name).clicked() {
+                    let n = self.core.lib.lock().unwrap().add(&id, songs);
+                    self.core.say(match n { 0 => format!("Déjà dans « {name} »"), 1 => format!("Ajouté à « {name} »"), n => format!("{n} titres ajoutés à « {name} »") });
+                    ui.close();
+                }
+            });
+        });
     }
 
     fn song_menu(&mut self, ui: &mut Ui, song: &Song, local: Option<&LocalTrack>, playlist: Option<&str>) {
@@ -615,22 +850,7 @@ impl App {
         if item(ui, ic::PLAY, "Lire") { self.play(vec![song.clone()], 0, false); ui.close() }
         if item(ui, ic::ARROW_LINE_UP, "Lire ensuite") { self.player.play_next(vec![song.clone()]); ui.close() }
         if item(ui, ic::QUEUE, "Ajouter à la file") { self.player.add_to_queue(vec![song.clone()], false); ui.close() }
-        ui.menu_button(format!("{}  Ajouter à une playlist", ic::LIST_PLUS), |ui| {
-            if ui.button(format!("{}  Nouvelle playlist", ic::PLUS)).clicked() {
-                let id = self.core.lib.lock().unwrap().create(&song.title, std::slice::from_ref(song));
-                self.rename = Some((id, song.title.clone()));
-                ui.close();
-            }
-            ui.separator();
-            let lists: Vec<(String, String)> = self.core.lib.lock().unwrap().playlists.iter().filter(|p| !p.is_smart()).map(|p| (p.id.clone(), p.name.clone())).collect();
-            for (id, name) in lists {
-                if ui.button(&name).clicked() {
-                    let n = self.core.lib.lock().unwrap().add(&id, std::slice::from_ref(song));
-                    self.core.say(if n == 0 { format!("Déjà dans « {name} »") } else { format!("Ajouté à « {name} »") });
-                    ui.close();
-                }
-            }
-        });
+        self.add_to_menu(ui, std::slice::from_ref(song), &song.title);
         let fav = self.core.lib.lock().unwrap().is_favorite(&song.id);
         if item(ui, ic::HEART, if fav { "Retirer des favoris" } else { "Ajouter aux favoris" }) { self.core.lib.lock().unwrap().toggle_favorite(song); ui.close() }
         ui.separator();
@@ -640,14 +860,7 @@ impl App {
         let album_id = if song.album_id.is_empty() { local.map(|t| t.album_id.clone()).unwrap_or_default() } else { song.album_id.clone() };
         if !album_id.is_empty() && item(ui, ic::VINYL_RECORD, "Voir l'album") { self.go(Page::Album(album_id)); ui.close() }
         if let Some(id) = song.youtube_id() && item(ui, ic::RADIO, "Radio de ce titre") {
-            let id = id.to_string();
-            let key = format!("radio:{id}");
-            let first = song.clone();
-            if let Some(Ok(p)) = self.fetch_page(&key, move || Ok(OnlinePage { songs: youtube::next(Some(&id), None)?.0, ..Default::default() })) {
-                let mut list = vec![first.clone()];
-                list.extend(p.songs.into_iter().filter(|s| s.id != first.id));
-                self.play(list, 0, false);
-            } else { self.play(vec![first], 0, false) }
+            self.start_radio(Some(song.clone()), Some(id.to_string()), None);
             ui.close();
         }
         if let Some(id) = song.youtube_id() && item(ui, ic::LINK, "Copier le lien") { ui.ctx().copy_text(format!("https://music.youtube.com/watch?v={id}")); ui.close() }
@@ -664,8 +877,8 @@ impl App {
             self.core.lib.lock().unwrap().remove(pid, &HashSet::from([song.id.clone()]));
             ui.close();
         }
-        if let Some(t) = local && item(ui, ic::TRASH, "Supprimer de l'ordinateur") {
-            self.core.lib.lock().unwrap().delete_tracks(&HashSet::from([t.id.clone()]));
+        if let Some(t) = local && item(ui, ic::TRASH, "Supprimer de l'ordinateur…") {
+            self.ask_delete(HashSet::from([t.id.clone()]));
             ui.close();
         }
     }
@@ -952,7 +1165,8 @@ impl App {
         if q.contains("://") { self.open_link(&q); return }
         self.submitted = q.clone();
         let key = format!("{:?}|{}", self.filter, q);
-        if self.cache.lock().unwrap().search.contains_key(&key) { return }
+        // Déjà là, sauf un échec : la même recherche refaite relance vraiment
+        { let mut c = self.cache.lock().unwrap(); match c.search.get(&key) { Some(Ok(_)) => return, Some(Err(_)) => { c.search.remove(&key); } None => {} } }
         let (cache, core, filter) = (self.cache.clone(), self.core.clone(), self.filter);
         std::thread::spawn(move || {
             let r = youtube::search(&q, filter).map_err(|e| e.to_string());
@@ -963,7 +1177,7 @@ impl App {
 
     fn open_link(&mut self, link: &str) {
         match youtube::parse_link(link) {
-            Some(youtube::Link::Video(id)) => self.play(vec![Song { id, ..Default::default() }], 0, false),
+            Some(youtube::Link::Video(id)) => { self.core.say("Lecture du lien…"); self.open_video = Some(id) }
             Some(youtube::Link::Playlist(id)) => self.go(Page::OnlinePlaylist(id)),
             Some(youtube::Link::Album(id)) => self.go(Page::Album(id)),
             Some(youtube::Link::Artist(id)) => self.go(Page::Artist(id)),
@@ -979,7 +1193,7 @@ impl App {
             let (name, songs, source) = match &text {
                 Some((name, t)) => (if name.is_empty() { "Ma liste".to_string() } else { name.clone() }, services::from_text(t), format!("text:{}", new_id())),
                 None => match services::from_link(&link) {
-                    Ok(i) => { if i.truncated { core.say("Spotify ne montre que les 100 premiers titres sans compte") } (if i.name.is_empty() { "Import".into() } else { i.name }, i.songs, link.clone()) }
+                    Ok(i) => { if i.truncated { core.say("Spotify ne montre que les 100 premiers titres sans compte") } (if i.name.is_empty() { "Import".into() } else { i.name }, i.songs, services::source_key(&link)) }
                     Err(e) => { core.say(e.to_string()); return }
                 },
             };
@@ -988,10 +1202,18 @@ impl App {
             let mut missing = 0;
             for (i, r) in songs.iter().enumerate() {
                 core.say(format!("Import « {name} » : {}/{total}", i + 1));
-                match services::best_match(r) { Ok(Some(s)) => found.push(s), _ => missing += 1 }
+                // Un raté passager du réseau ne fait pas perdre le titre
+                let hit = (0..4).find_map(|k| { if k > 0 { std::thread::sleep(std::time::Duration::from_millis(1500 * k)) } services::best_match(r).ok() }).flatten();
+                match hit { Some(s) => found.push(s), None => missing += 1 }
             }
-            let (pid, n) = core.lib.lock().unwrap().save_imported(&name, &source, &found, Some(download));
-            if download { let have = core.lib.lock().unwrap().ids(); core.downloads.enqueue(found, Some(pid), &have); }
+            if found.is_empty() { core.say(format!("« {name} » : aucun titre trouvé sur YouTube Music")); return }
+            let (pid, n) = {
+                let mut lib = core.lib.lock().unwrap();
+                // Le même lien partagé deux fois porte un « ?si=… » différent : même playlist, pas une deuxième
+                let same = lib.playlists.iter().map(|p| p.source.clone()).find(|s| services::source_of(s).is_some() && services::source_key(s) == source);
+                lib.save_imported(&name, &same.unwrap_or(source), &found, Some(download))
+            };
+            if download { core.enqueue_for(found, Some(pid)); }
             core.say(format!("« {name} » : {n} titre(s) ajouté(s){}", if missing > 0 { format!(", {missing} introuvable(s)") } else { String::new() }));
         });
     }
@@ -1189,6 +1411,14 @@ impl App {
         let v: Vec<Song> = self.core.lib.lock().unwrap().display_tracks().into_iter().filter(|t| norm(&main_artist(&t.artist)) == a).map(|t| t.song()).collect();
         let v = Arc::new(v);
         self.views.mine = Some((key, v.clone()));
+        v
+    }
+
+    fn missing_view(&mut self, page: &str, songs: &[Song]) -> Arc<Vec<Song>> {
+        let key = (self.lib_version(), page.to_string());
+        if let Some((k, v)) = &self.views.missing && *k == key { return v.clone() }
+        let v = Arc::new(self.core.lib.lock().unwrap().missing_any(songs));
+        self.views.missing = Some((key, v.clone()));
         v
     }
 
@@ -1395,8 +1625,7 @@ impl App {
         let songs2 = view.clone();
         self.header(ui, art, kind, &p.name, &p.folder, &format!("{} titres · {}", songs.len(), format_duration(total)), songs, &mut |app, ui| {
             if !missing.is_empty() && theme::tool(ui, ic::DOWNLOAD_SIMPLE, &format!("Télécharger les {} manquants", missing.len())).clicked() {
-                let have = app.core.lib.lock().unwrap().ids();
-                let n = app.core.downloads.enqueue(missing.clone(), Some(pp.id.clone()), &have);
+                let n = app.core.enqueue_for(missing.clone(), Some(pp.id.clone()));
                 app.core.say(format!("{n} titre(s) à télécharger"));
             }
             let r = theme::tool(ui, ic::DOTS_THREE, "");
@@ -1415,10 +1644,10 @@ impl App {
                         let mut out = format!("#EXTM3U\n#PLAYLIST:{}\n", pp.name);
                         for s in &songs2.1 {
                             out += &format!("#EXTINF:{},{} - {}\n", s.dur, s.artist, s.title);
-                            out += &lib.track(&s.id).map(|t| lib.path_of(t).display().to_string()).unwrap_or(format!("https://music.youtube.com/watch?v={}", s.id));
+                            out += &lib.find_song(s).map(|t| lib.path_of(t).display().to_string()).unwrap_or(format!("https://music.youtube.com/watch?v={}", s.id));
                             out.push('\n');
                         }
-                        let _ = std::fs::write(path, out);
+                        if let Err(e) = std::fs::write(path, out) { app.core.say(format!("Export impossible : {e}")) }
                     }
                 }
                 if !pp.is_favorites() {
@@ -1471,36 +1700,53 @@ impl App {
         if editable { theme::footnote(ui, "Glisse un morceau pour changer sa place.") }
     }
 
+    /// Nombre de copies en trop, recompté en arrière-plan quand la bibliothèque change (au plus toutes les 5 s).
+    fn extra_copies(&self) -> usize {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (seen, n) = *self.dup_count.lock().unwrap();
+        if self.core.lib.lock().unwrap().version != seen && !self.dup_busy.swap(true, SeqCst) {
+            let (core, out, busy) = (self.core.clone(), self.dup_count.clone(), self.dup_busy.clone());
+            std::thread::spawn(move || {
+                let (v, tracks, uses) = { let l = core.lib.lock().unwrap(); (l.version, l.display_tracks(), l.uses()) };
+                let n = crate::library::find_duplicates(tracks, &uses).iter().map(|g| g.len() - 1).sum();
+                *out.lock().unwrap() = (v, n);
+                core.repaint();
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                busy.store(false, SeqCst);
+            });
+        }
+        n
+    }
+
     fn page_duplicates(&mut self, ui: &mut Ui) {
         theme::page_title(ui, "Doublons", "");
         if self.dups.is_none() { self.dups = Some(self.core.lib.lock().unwrap().duplicates()) }
         let groups = self.dups.clone().unwrap_or_default();
         if groups.is_empty() { theme::empty_state(ui, ic::CHECK_CIRCLE, "Aucun doublon", "Chaque morceau n'est qu'une fois sur l'ordinateur."); return }
-        ui.label(RichText::new(format!("{} titres en plusieurs exemplaires. La meilleure copie est en premier ; supprimer garde ses places dans les playlists, et la suppression vaut pour tes autres appareils.", groups.len())).color(theme::weak(ui)));
+        ui.label(RichText::new(format!("{} en plusieurs exemplaires. La meilleure copie est en premier ; supprimer garde ses places dans les playlists, et la suppression vaut pour tes autres appareils.", plural(groups.len(), "titre"))).color(theme::weak(ui)));
         ui.add_space(8.0);
         if theme::primary(ui, ic::CHECK, &format!("Garder la meilleure copie partout ({} fichiers en moins)", groups.iter().map(|g| g.len() - 1).sum::<usize>())).clicked() {
-            let mut lib = self.core.lib.lock().unwrap();
-            for g in &groups { lib.keep_only(&g[0].id, &g[1..].iter().map(|t| t.id.clone()).collect::<Vec<_>>()) }
-            drop(lib);
-            self.core.say("Doublons supprimés");
-            self.dups = None;
+            self.confirm = Some(Confirm { title: "Supprimer les copies en double ?".into(), button: "Supprimer", act: Act::KeepBest,
+                text: format!("{} effacés, ici et sur tes appareils jumelés. La meilleure copie de chaque titre reste.", plural(groups.iter().map(|g| g.len() - 1).sum::<usize>(), "fichier")) });
             return;
         }
         let mut action: Option<(String, Vec<String>)> = None;
+        let uses = self.core.lib.lock().unwrap().uses();
         for g in &groups {
             theme::group(ui, &format!("{} — {}", g[0].title, g[0].artist), |gr| {
-                for (i, t) in g.iter().enumerate() {
-                    let n = self.core.lib.lock().unwrap().playlist_count(&t.id);
+                for (i, t) in g.iter().enumerate().take(6) {
+                    let n = uses.get(&t.id).copied().unwrap_or(0);
                     let help = format!("{} kbit/s · {}:{:02} · {} playlist(s) · {}", t.bitrate_kbps, t.duration_sec / 60, t.duration_sec % 60, n, t.file_name);
                     gr.row(&format!("{}{}", t.ext().to_uppercase(), if i == 0 { "  · meilleure" } else { "" }), &help, |ui| {
                         if theme::tool(ui, "", "Garder celle-ci").clicked() { action = Some((t.id.clone(), g.iter().filter(|o| o.id != t.id).map(|o| o.id.clone()).collect())) }
                     });
                 }
+                if g.len() > 6 { gr.row(&format!("… et {} de plus", plural(g.len() - 6, "copie")), "", |_| {}) }
             });
         }
         if let Some((keep, others)) = action {
-            self.core.lib.lock().unwrap().keep_only(&keep, &others);
-            self.core.say("Copie en double supprimée");
+            let n = self.core.lib.lock().unwrap().keep_only(&keep, &others);
+            self.core.say(match n { 0 => NO_FOLDER.to_string(), 1 => "Copie en double supprimée".into(), n => format!("{n} copies en double supprimées") });
             self.dups = None;
         }
     }
@@ -1515,7 +1761,9 @@ impl App {
             }
         });
         ui.add_space(10.0);
-        if theme::danger(ui, ic::TRASH, "Vider la corbeille").clicked() { self.core.lib.lock().unwrap().empty_trash(); }
+        if theme::danger(ui, ic::TRASH, "Vider la corbeille").clicked() {
+            self.confirm = Some(Confirm { title: "Vider la corbeille ?".into(), text: format!("{} effacées pour de bon.", plural(trash.len(), "playlist")), button: "Vider", act: Act::EmptyTrash });
+        }
     }
 
     fn page_online_album(&mut self, ui: &mut Ui, id: &str) {
@@ -1525,13 +1773,13 @@ impl App {
             None => { ui.add_space(30.0); ui.spinner(); }
             Some(Err(e)) => theme::empty_state(ui, ic::CLOUD_SLASH, "Album indisponible", &e),
             Some(Ok(p)) => {
-                let missing = self.core.lib.lock().unwrap().missing_any(&p.songs);
+                let missing = self.missing_view(&key, &p.songs);
                 let pid = id.to_string();
                 let pp = p.clone();
                 let detail = [p.subtitle.clone(), p.second_subtitle.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
                 let clicked = self.header(ui, Art::Url(p.thumb.clone()), "ALBUM", &p.title, p.artist_name.as_deref().unwrap_or(""), &detail, &p.songs, &mut |app, ui| {
                     if missing.is_empty() { ui.label(RichText::new(format!("{}  Sur l'ordinateur", ic::CHECK_CIRCLE)).color(Color32::from_rgb(52, 170, 90))); }
-                    else if theme::tool(ui, ic::DOWNLOAD_SIMPLE, &format!("Télécharger ({})", missing.len())).clicked() { app.core.enqueue(missing.clone()); }
+                    else if theme::tool(ui, ic::DOWNLOAD_SIMPLE, &format!("Télécharger ({})", missing.len())).clicked() { app.core.enqueue(missing.to_vec()); }
                     if theme::tool(ui, ic::PLUS, "Ajouter aux playlists").clicked() {
                         app.core.lib.lock().unwrap().save_imported(&pp.title, &format!("yt:{}", pp.playlist_id.clone().unwrap_or(pid.clone())), &pp.songs, None);
                         app.core.say("Enregistré dans tes playlists");
@@ -1557,8 +1805,7 @@ impl App {
                     if theme::tool(ui, ic::PLUS, "Enregistrer").on_hover_text("Reste synchronisée avec YouTube").clicked() { app.core.lib.lock().unwrap().save_imported(&pp.title, &source, &pp.songs, Some(false)); app.core.say("Playlist enregistrée") }
                     if theme::tool(ui, ic::DOWNLOAD_SIMPLE, "Enregistrer et télécharger").clicked() {
                         let (pid, _) = app.core.lib.lock().unwrap().save_imported(&pp.title, &source, &pp.songs, Some(true));
-                        let have = app.core.lib.lock().unwrap().ids();
-                        app.core.downloads.enqueue(pp.songs.clone(), Some(pid), &have);
+                        app.core.enqueue_for(pp.songs.clone(), Some(pid));
                     }
                 });
                 self.track_table(ui, &p.songs, Table { album: true, ..Default::default() });
@@ -1577,8 +1824,7 @@ impl App {
                 let radio = p.radio_id.clone();
                 self.header(ui, art, "ARTISTE", &p.title, "", &p.subtitle, &[], &mut |app, ui| {
                     if let Some(r) = radio.clone() && theme::primary(ui, ic::RADIO, "Radio de l'artiste").clicked() {
-                        let key = format!("artistradio:{r}");
-                        if let Some(Ok(pp)) = app.fetch_page(&key, move || Ok(OnlinePage { songs: youtube::next(None, Some(&r))?.0, ..Default::default() })) { app.play(pp.songs, 0, false) }
+                        app.start_radio(None, None, Some(r));
                     }
                 });
                 let mine = self.mine_view(&p.title);
@@ -1965,7 +2211,9 @@ impl App {
                 theme::group(ui, "Historique d'écoute", |g| {
                     let n = self.core.lib.lock().unwrap().listens.len();
                     g.row(&format!("{n} écoutes enregistrées"), "elles servent au récap et aux playlists intelligentes", |ui| {
-                        if theme::danger(ui, "", "Tout effacer").clicked() { self.core.lib.lock().unwrap().clear_history(0); self.core.say("Historique effacé") }
+                        if theme::danger(ui, "", "Tout effacer").clicked() {
+                            self.confirm = Some(Confirm { title: "Effacer tout l'historique ?".into(), text: format!("Les {n} écoutes et le récap sont effacés de cet ordinateur."), button: "Tout effacer", act: Act::ClearHistory });
+                        }
                         if theme::tool(ui, "", "Effacer la dernière heure").clicked() { let n = self.core.lib.lock().unwrap().clear_history(now_ms() - 3_600_000); self.core.say(format!("{n} écoute(s) effacée(s)")) }
                     });
                 });
@@ -2119,6 +2367,8 @@ impl App {
 
     fn toggle_play(&mut self) {
         if self.player.current().is_none() { return }
+        // Morceau en préparation : on choisit s'il partira ou non une fois prêt
+        if self.player.loading && let Some(p) = &mut self.pending_load { p.1 = !p.1; self.player.playing = p.1; return }
         if self.player.playing { self.player.pause() }
         else if self.player.needs_load() { self.pending_load = Some((self.player.index, true, self.player.restore_position())) }
         else { self.player.play() }
@@ -2194,9 +2444,9 @@ impl App {
         // ⌘W / Ctrl+W ferme la fenêtre sans quitter : la musique continue
         if k(cmd, Key::W) { close_window(ctx) }
         // Échap ferme d'abord un menu ouvert ou une fenêtre (renommer, infos) : elle leur est laissée
-        let esc_owned = egui::Popup::is_any_open(ctx) || self.rename.is_some() || self.edit.is_some();
+        let esc_owned = egui::Popup::is_any_open(ctx) || self.rename.is_some() || self.edit.is_some() || self.confirm.is_some();
         if !esc_owned && k(Modifiers::NONE, Key::Escape) {
-            if self.show_shortcuts { self.show_shortcuts = false } else if self.side != Side::None { self.side = Side::None }
+            if self.show_shortcuts { self.show_shortcuts = false } else if self.page == Page::NowPlaying { self.toggle_now() } else if self.side != Side::None { self.side = Side::None } else { self.selected.clear() }
         }
         if typing { return }
         if k(Modifiers::NONE, Key::Space) { self.toggle_play() }
@@ -2210,8 +2460,9 @@ impl App {
         if k(Modifiers::NONE, Key::M) { self.toggle_mute() }
         if k(Modifiers::NONE, Key::S) { self.player.toggle_shuffle() }
         if k(Modifiers::NONE, Key::R) { self.cycle_repeat() }
-        if k(Modifiers::NONE, Key::L) || k(cmd, Key::L) { self.side = if self.side == Side::Lyrics { Side::None } else { Side::Lyrics } }
-        if k(Modifiers::NONE, Key::Q) || k(cmd, Key::U) { self.side = if self.side == Side::Queue { Side::None } else { Side::Queue } }
+        if k(Modifiers::NONE, Key::L) || k(cmd, Key::L) { if self.page == Page::NowPlaying { self.now_tab = 1 } else { self.side = if self.side == Side::Lyrics { Side::None } else { Side::Lyrics } } }
+        if k(Modifiers::NONE, Key::N) { self.toggle_now() }
+        if k(Modifiers::NONE, Key::Q) || k(cmd, Key::U) { if self.page == Page::NowPlaying { self.now_tab = 0 } else { self.side = if self.side == Side::Queue { Side::None } else { Side::Queue } } }
         if (k(cmd, Key::OpenBracket) || k(Modifiers::ALT, Key::ArrowLeft) || k(Modifiers::NONE, Key::Backspace)) && let Some(p) = self.history.pop() { self.page = p }
         if k(cmd, Key::Slash) || k(Modifiers::SHIFT, Key::Questionmark) || k(Modifiers::NONE, Key::Questionmark) || k(Modifiers::NONE, Key::F1) { self.show_shortcuts = !self.show_shortcuts }
         if ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Extra1)) && let Some(p) = self.history.pop() { self.page = p }
@@ -2226,7 +2477,7 @@ impl App {
             let step = self.seek_step();
             match e {
                 E::Play => { if !self.player.playing { self.toggle_play() } }
-                E::Pause | E::Stop => { if self.player.playing { self.player.pause() } }
+                E::Pause | E::Stop => { if self.player.playing { self.toggle_play() } }
                 E::Toggle => self.toggle_play(),
                 E::Next => self.next(),
                 E::Previous => self.previous(),
@@ -2236,7 +2487,7 @@ impl App {
                 E::SeekBy(D::Backward, d) => self.player.seek_by(-d.as_secs_f64()),
                 E::SetPosition(p) => self.player.seek(p.0.as_secs_f64()),
                 E::SetVolume(v) => self.set_volume(v as f32),
-                E::SetShuffle(_) => self.player.toggle_shuffle(),
+                E::SetShuffle(on) => if on != self.player.shuffle { self.player.toggle_shuffle() },
                 E::Raise => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
                 E::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 _ => {}
@@ -2315,9 +2566,21 @@ impl App {
             if resp.changed() {
                 self.submitted.clear();
                 if !self.query.contains("://") && !self.query.trim().is_empty() {
-                    let (q, cache, core) = (self.query.clone(), self.cache.clone(), self.core.clone());
-                    std::thread::spawn(move || { let s = youtube::suggestions(&q); cache.lock().unwrap().suggestions = s; core.repaint() });
+                    self.sugg_due = Some(std::time::Instant::now() + std::time::Duration::from_millis(180));
                 }
+            }
+            // Suggestions : une demande quand la frappe s'arrête, pas une par lettre (les réponses arrivaient dans le désordre)
+            if let Some(due) = self.sugg_due {
+                let left = due.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    self.sugg_due = None;
+                    let n = self.sugg_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    let (q, cache, core, seq) = (self.query.clone(), self.cache.clone(), self.core.clone(), self.sugg_seq.clone());
+                    std::thread::spawn(move || {
+                        let s = youtube::suggestions(&q);
+                        if seq.load(std::sync::atomic::Ordering::Relaxed) == n { cache.lock().unwrap().suggestions = s; core.repaint() }
+                    });
+                } else { ui.ctx().request_repaint_after(left) }
             }
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { self.submit_search() }
         }
@@ -2380,13 +2643,13 @@ impl App {
         let dim = if has { ink } else { weak.gamma_multiply(0.6) };
         ui.spacing_mut().item_spacing.x = 0.0;
         let on = |b: bool| if b { accent() } else { weak };
-        if theme::icon_button(ui, ic::SHUFFLE, 14.0, on(self.player.shuffle)).on_hover_text("Aléatoire  (S)").clicked() { self.player.toggle_shuffle() }
-        if theme::icon_button_rt(ui, theme::filled(ic::REWIND, 19.0), 19.0, dim).on_hover_text("Précédent  (⌘←)").clicked() { self.previous() }
+        if theme::named(theme::icon_button(ui, ic::SHUFFLE, 14.0, on(self.player.shuffle)), "Aléatoire  (S)").clicked() { self.player.toggle_shuffle() }
+        if theme::named(theme::icon_button_rt(ui, theme::filled(ic::REWIND, 19.0), 19.0, dim), "Précédent  (⌘←)").clicked() { self.previous() }
         let play = if self.player.loading { ic::SPINNER_GAP } else if self.player.playing { ic::PAUSE } else { ic::PLAY };
-        if theme::icon_button_rt(ui, theme::filled(play, 22.0), 22.0, dim).on_hover_text("Lecture / pause  (espace)").clicked() { self.toggle_play() }
-        if theme::icon_button_rt(ui, theme::filled(ic::FAST_FORWARD, 19.0), 19.0, dim).on_hover_text("Suivant  (⌘→)").clicked() { self.next() }
+        if theme::named(theme::icon_button_rt(ui, theme::filled(play, 22.0), 22.0, dim), "Lecture / pause  (espace)").clicked() { self.toggle_play() }
+        if theme::named(theme::icon_button_rt(ui, theme::filled(ic::FAST_FORWARD, 19.0), 19.0, dim), "Suivant  (⌘→)").clicked() { self.next() }
         let rep = if self.player.repeat == Repeat::One { ic::REPEAT_ONCE } else { ic::REPEAT };
-        if theme::icon_button(ui, rep, 14.0, on(self.player.repeat != Repeat::Off)).on_hover_text("Répéter  (R)").clicked() { self.cycle_repeat() }
+        if theme::named(theme::icon_button(ui, rep, 14.0, on(self.player.repeat != Repeat::Off)), "Répéter  (R)").clicked() { self.cycle_repeat() }
         ui.add_space(10.0);
         let right_w = 5.0 * 31.0 + 4.0;
         let mid_w = (ui.available_width() - right_w).max(80.0);
@@ -2394,8 +2657,17 @@ impl App {
         // Pochette
         let art = egui::Rect::from_min_size(egui::pos2(mid.left(), mid.center().y - 20.0), egui::vec2(36.0, 36.0));
         match &cur {
-            Some(c) => self.cover_at(ui, art, &c.song, 4.0),
+            Some(c) => { self.cover_at(ui, art, &c.song, 4.0); }
             None => { ui.painter().rect_filled(art, 4, weak.gamma_multiply(0.15)); ui.painter().text(art.center(), egui::Align2::CENTER_CENTER, ic::MUSIC_NOTES, egui::FontId::proportional(18.0), weak); }
+        }
+        // Un clic sur la pochette ouvre la page « En lecture »
+        if has {
+            let r = theme::named(ui.interact(art, egui::Id::unique("vers-en-lecture"), egui::Sense::click()), "Ouvrir « En lecture »  (N)");
+            if r.hovered() {
+                ui.painter().rect_filled(art, 4, Color32::from_black_alpha(110));
+                ui.painter().text(art.center(), egui::Align2::CENTER_CENTER, ic::ARROWS_OUT_SIMPLE, egui::FontId::proportional(16.0), Color32::WHITE);
+            }
+            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { self.toggle_now() }
         }
         // Progression : fine ligne sous la pochette et le texte, cliquer ou glisser pour avancer
         let pos = self.player.position();
@@ -2457,46 +2729,61 @@ impl App {
                     ui.label(RichText::new(ic::SPEAKER_SIMPLE_HIGH).size(14.0).color(theme::weak(ui)));
                 });
             });
-            // Sortie audio
-            let r = theme::icon_button(ui, ic::BROADCAST, 18.0, tint(!self.player.output.is_empty())).on_hover_text("Sortie audio");
-            if r.clicked() { self.refresh_outputs() }
-            let mut pick = None;
-            egui::Popup::menu(&r).show(|ui| {
-                ui.label(RichText::new("Sortie audio").color(weak).size(11.0));
-                let cur = self.player.output.clone();
-                if ui.add(egui::Button::selectable(cur.is_empty(), "Sortie du système")).clicked() { pick = Some(String::new()); ui.close() }
-                for o in &self.outputs { if ui.add(egui::Button::selectable(&cur == o, o)).clicked() { pick = Some(o.clone()); ui.close() } }
-            });
-            if let Some(o) = pick && o != self.player.output { self.set_output(&o) }
+            self.output_button(ui, ink);
             if theme::icon_button(ui, ic::LIST_BULLETS, 18.0, tint(self.side == Side::Queue)).on_hover_text("À suivre  (Q)").clicked() { self.side = if self.side == Side::Queue { Side::None } else { Side::Queue } }
             let lyr = self.side == Side::Lyrics;
             if theme::icon_button_rt(ui, if lyr { theme::filled(ic::CHAT_CENTERED_TEXT, 18.0) } else { RichText::new(ic::CHAT_CENTERED_TEXT) }, 18.0, tint(lyr)).on_hover_text("Paroles  (L)").clicked() { self.side = if lyr { Side::None } else { Side::Lyrics } }
-            // ••• : favori, artiste, minuterie de sommeil
-            let asleep = self.player.sleep_at.is_some() || self.player.sleep_end_of_track;
-            let r = theme::dots_button(ui, if asleep { accent() } else { ink }).on_hover_text("Plus");
-            egui::Popup::menu(&r).show(|ui| {
-                if let Some(c) = &cur {
-                    if ui.button(format!("{}  {}", ic::HEART, if fav { "Retirer des favoris" } else { "Ajouter aux favoris" })).clicked() { self.core.lib.lock().unwrap().toggle_favorite(&c.song); ui.close() }
-                    if !c.song.artist_id.is_empty() && ui.button(format!("{}  Voir l'artiste", ic::MICROPHONE_STAGE)).clicked() { self.go(Page::Artist(c.song.artist_id.clone())); ui.close() }
-                    let album = self.core.lib.lock().unwrap().display_of(&c.song.id).map(|t| t.album).filter(|a| !a.is_empty());
-                    if let Some(a) = album && ui.button(format!("{}  Voir l'album", ic::VINYL_RECORD)).clicked() { self.go(Page::LocalAlbum(a)); ui.close() }
-                    ui.separator();
-                }
-                let tip = match self.player.sleep_at { Some(t) => format!("Arrêt dans {} min", t.saturating_duration_since(std::time::Instant::now()).as_secs().div_ceil(60)), None if self.player.sleep_end_of_track => "Arrêt à la fin du morceau".into(), None => "Minuterie de sommeil".into() };
-                ui.menu_button(format!("{}  {tip}", ic::MOON), |ui| {
-                    for m in [5u64, 15, 30, 45, 60, 90] { if ui.button(format!("Dans {m} minutes")).clicked() { self.player.sleep_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(m * 60)); self.player.sleep_end_of_track = false; ui.close() } }
-                    if ui.button("À la fin du morceau").clicked() { self.player.sleep_end_of_track = true; self.player.sleep_at = None; ui.close() }
-                    if asleep { ui.separator(); if ui.button("Annuler la minuterie").clicked() { self.player.sleep_at = None; self.player.sleep_end_of_track = false; ui.close() } }
-                });
+            self.more_button(ui, &cur, ink);
+        });
+    }
+
+    fn output_button(&mut self, ui: &mut Ui, ink: Color32) {
+        // Sortie audio
+        let r = theme::icon_button(ui, ic::BROADCAST, 18.0, if self.player.output.is_empty() { ink } else { theme::tint() }).on_hover_text("Sortie audio");
+        if r.clicked() { self.refresh_outputs() }
+        let mut pick = None;
+        egui::Popup::menu(&r).show(|ui| {
+            ui.label(RichText::new("Sortie audio").color(theme::weak(ui)).size(11.0));
+            let cur = self.player.output.clone();
+            if ui.add(egui::Button::selectable(cur.is_empty(), "Sortie du système")).clicked() { pick = Some(String::new()); ui.close() }
+            for o in &self.outputs { if ui.add(egui::Button::selectable(&cur == o, o)).clicked() { pick = Some(o.clone()); ui.close() } }
+        });
+        if let Some(o) = pick && o != self.player.output { self.set_output(&o) }
+    }
+
+    fn more_button(&mut self, ui: &mut Ui, cur: &Option<crate::player::QueueItem>, ink: Color32) {
+        let fav = cur.as_ref().is_some_and(|c| self.core.lib.lock().unwrap().is_favorite(&c.song.id));
+        // ••• : favori, artiste, minuterie de sommeil
+        let asleep = self.player.sleep_at.is_some() || self.player.sleep_end_of_track;
+        let r = theme::dots_button(ui, if asleep { accent() } else { ink }).on_hover_text("Plus");
+        egui::Popup::menu(&r).show(|ui| {
+            if let Some(c) = cur {
+                if ui.button(format!("{}  {}", ic::HEART, if fav { "Retirer des favoris" } else { "Ajouter aux favoris" })).clicked() { self.core.lib.lock().unwrap().toggle_favorite(&c.song); ui.close() }
+                if !c.song.artist_id.is_empty() && ui.button(format!("{}  Voir l'artiste", ic::MICROPHONE_STAGE)).clicked() { self.go(Page::Artist(c.song.artist_id.clone())); ui.close() }
+                let album = self.core.lib.lock().unwrap().display_of(&c.song.id).map(|t| t.album).filter(|a| !a.is_empty());
+                if let Some(a) = album && ui.button(format!("{}  Voir l'album", ic::VINYL_RECORD)).clicked() { self.go(Page::LocalAlbum(a)); ui.close() }
+                ui.separator();
+            }
+            let tip = match self.player.sleep_at { Some(t) => format!("Arrêt dans {} min", t.saturating_duration_since(std::time::Instant::now()).as_secs().div_ceil(60)), None if self.player.sleep_end_of_track => "Arrêt à la fin du morceau".into(), None => "Minuterie de sommeil".into() };
+            ui.menu_button(format!("{}  {tip}", ic::MOON), |ui| {
+                for m in [5u64, 15, 30, 45, 60, 90] { if ui.button(format!("Dans {m} minutes")).clicked() { self.player.sleep_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(m * 60)); self.player.sleep_end_of_track = false; ui.close() } }
+                if ui.button("À la fin du morceau").clicked() { self.player.sleep_end_of_track = true; self.player.sleep_at = None; ui.close() }
+                if asleep { ui.separator(); if ui.button("Annuler la minuterie").clicked() { self.player.sleep_at = None; self.player.sleep_end_of_track = false; ui.close() } }
             });
         });
     }
 
     fn side_panel(&mut self, ui: &mut Ui) {
-        if self.side == Side::Queue { ui.add_space(4.0); }
         match self.side {
-            Side::Queue => {
-                if let Some(c) = self.player.current().cloned() {
+            Side::Queue => { ui.add_space(4.0); self.queue_panel(ui, true) }
+            Side::Lyrics => self.lyrics_panel(ui),
+            Side::None => {}
+        }
+    }
+
+    /// File d'attente (panneau de droite et page « En lecture »).
+    fn queue_panel(&mut self, ui: &mut Ui, show_current: bool) {
+                if show_current && let Some(c) = self.player.current().cloned() {
                     ui.label(theme::section("En cours"));
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), egui::Sense::hover());
                     let cov = egui::Rect::from_min_size(rect.left_top() + egui::vec2(4.0, 6.0), egui::vec2(40.0, 40.0));
@@ -2510,7 +2797,8 @@ impl App {
                 }
                 let next: Vec<_> = self.player.up_next().to_vec();
                 ui.horizontal(|ui| {
-                    ui.label(theme::section("À suivre"));
+                    // Page « En lecture » : l'onglet dit déjà « À suivre »
+                    if show_current { ui.label(theme::section("À suivre")); } else if !next.is_empty() { ui.label(RichText::new(plural_n(next.len(), "titre")).size(12.5).color(theme::weak(ui))); }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !next.is_empty() && ui.add(egui::Button::new(RichText::new("Effacer").color(accent())).frame(false)).clicked() { self.player.clear_up_next() }
                     });
@@ -2547,8 +2835,10 @@ impl App {
                     }
                 });
                 if let Some((from, to)) = moved { self.player.move_item(from, to) }
-            }
-            Side::Lyrics => {
+    }
+
+    /// Paroles (panneau de droite et page « En lecture »).
+    fn lyrics_panel(&mut self, ui: &mut Ui) {
                 let Some(c) = self.player.current().cloned() else { theme::empty_state(ui, ic::QUOTES, "Rien en lecture", "Les paroles s'affichent ici pendant l'écoute."); return };
                 if !self.core.settings.lock().unwrap().lyrics { theme::empty_state(ui, ic::QUOTES, "Paroles désactivées", "Active-les dans Réglages › Lecture."); return }
                 let key = c.song.id.clone();
@@ -2568,7 +2858,13 @@ impl App {
                         ui.add_space(30.0);
                         ui.vertical_centered(|ui| ui.spinner());
                     }
-                    Some(None) => theme::empty_state(ui, ic::CLOUD_SLASH, "Paroles indisponibles", "Le service de paroles ne répond pas."),
+                    Some(None) => {
+                        theme::empty_state(ui, ic::CLOUD_SLASH, "Paroles indisponibles", "Le service de paroles ne répond pas.");
+                        ui.vertical_centered(|ui| if theme::secondary(ui, ic::ARROWS_CLOCKWISE, "Réessayer").clicked() {
+                            self.cache.lock().unwrap().lyrics.remove(&key);
+                            self.loading.remove(&format!("lyrics:{key}"));
+                        });
+                    }
                     Some(Some(l)) if l.is_empty() => theme::empty_state(ui, ic::QUOTES, "Pas de paroles", "Aucune parole trouvée pour ce titre."),
                     Some(Some(l)) => {
                         let now = (self.player.position() * 1000.0) as i64;
@@ -2602,9 +2898,6 @@ impl App {
                         if let Some(t) = seek { self.player.seek(t as f64 / 1000.0); self.lyrics_user_at = None; self.lyrics_follow.1 = None }
                     }
                 }
-            }
-            Side::None => {}
-        }
     }
 }
 
@@ -2663,6 +2956,7 @@ impl App {
     fn ui_app(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.shortcuts(&ctx);
+        self.covers.begin(&ctx);
         self.poll_outputs();
         self.expire_views();
         // Lecture et touches multimédia : dans `logic`, qui tourne aussi fenêtre cachée
@@ -2689,6 +2983,7 @@ impl App {
                     let nav = |ui: &mut Ui, app: &mut App, p: Page, icon: &str, label: &str, badge: Option<String>| {
                         if theme::sidebar_item(ui, icon, label, badge, app.page == p).clicked() {
                             app.history.clear();
+                            app.selected.clear();
                             if p == Page::Search { app.focus_search = true; app.submitted.clear() }
                             app.page = p;
                         }
@@ -2701,13 +2996,16 @@ impl App {
                     nav(ui, self, Page::Albums, ic::VINYL_RECORD, "Albums", None);
                     nav(ui, self, Page::Songs, ic::MUSIC_NOTE, "Morceaux", None);
                     nav(ui, self, Page::Downloads, ic::DOWNLOAD_SIMPLE, "Téléchargements", if self.core.downloads.blocked().is_some() { Some("!".into()) } else { (n_dl > 0).then(|| n_dl.to_string()) });
+                    let extra = self.extra_copies();
+                    if self.page != Page::Duplicates { self.dups = None }
+                    nav(ui, self, Page::Duplicates, ic::COPY, "Doublons", (extra > 0).then(|| extra.to_string()));
                     theme::sidebar_header(ui, "Playlists");
                     nav(ui, self, Page::Playlists, ic::DOTS_NINE, "Toutes les playlists", None);
                     for (id, name, smart, fav, first) in lists.iter() {
                         let (resp, icon) = theme::sidebar_row(ui, name, None, self.page == Page::Playlist(id.clone()));
                         match first {
                             // Petite pochette, comme les playlists de la barre latérale de Musique
-                            Some(song) if !*fav => self.cover_at(ui, icon.shrink(1.0), song, 4.0),
+                            Some(song) if !*fav => { self.cover_at(ui, icon.shrink(1.0), song, 4.0); }
                             _ => { ui.painter().text(icon.center(), egui::Align2::CENTER_CENTER, if *fav { ic::HEART } else if *smart { ic::SPARKLE } else { ic::MUSIC_NOTES_SIMPLE }, egui::FontId::proportional(18.0), theme::tint()); }
                         }
                         if resp.clicked() { self.go(Page::Playlist(id.clone())) }
@@ -2723,7 +3021,8 @@ impl App {
                 nav_b(ui, self, Page::Settings, ic::GEAR_SIX, "Réglages");
             });
         // Filet entre la barre latérale et le contenu
-        if self.side != Side::None {
+        let side = self.side != Side::None && self.page != Page::NowPlaying;
+        if side {
             egui::Panel::right("cote").resizable(true).default_size(300.0).size_range(250.0..=460.0)
                 .frame(egui::Frame::new().fill(theme::sidebar_fill(ui)).inner_margin(egui::Margin { left: 22, right: 16, top: top_pad, bottom: 8 }))
                 .show(ui, |ui| self.side_panel(ui));
@@ -2731,9 +3030,11 @@ impl App {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(panel_fill)).show(ui, |ui| {
             let full = ui.max_rect();
             ui.painter().vline(full.left(), full.y_range(), theme::divider(ui));
-            if self.side != Side::None { ui.painter().vline(full.right(), full.y_range(), theme::divider(ui)); }
+            if side { ui.painter().vline(full.right(), full.y_range(), theme::divider(ui)); }
             self.content_rect = full;
+            if self.page == Page::NowPlaying { self.now_background(ui, full) }
             self.toolbar(ui);
+            if self.page == Page::NowPlaying { self.page_now(ui); return }
             let page = self.page.clone();
             if page == Page::Artists {
                 self.page_artists(ui);
@@ -2749,7 +3050,7 @@ impl App {
                     Page::Search => self.page_search(ui),
                     Page::Songs => self.page_songs(ui),
                     Page::Albums => self.page_albums(ui),
-                    Page::Artists => {}
+                    Page::Artists | Page::NowPlaying => {}
                     Page::Playlists => self.page_playlists(ui),
                     Page::Playlist(id) => self.page_playlist(ui, &id),
                     Page::Album(id) => self.page_online_album(ui, &id),
@@ -2770,7 +3071,7 @@ impl App {
                 });
             });
         });
-        self.mini_player(&ctx);
+        if self.page != Page::NowPlaying { self.mini_player(&ctx) }
         // Renommer une playlist
         if let Some((id, mut name)) = self.rename.take() {
             let (mut done, mut cancel) = (false, false);
@@ -2819,6 +3120,7 @@ impl App {
             });
             if done { self.core.lib.lock().unwrap().set_edit(&file, e) } else if !cancel && !m.should_close() { self.edit = Some((file, e)) }
         }
+        if let Some(c) = self.confirm.take() { self.confirm_window(&ctx, c) }
         if self.show_shortcuts { self.shortcuts_window(&ctx) }
         // Messages : capsule au-dessus de la barre de lecture
         let toast = self.core.toast.lock().unwrap().clone();
@@ -2841,6 +3143,37 @@ impl App {
         let _ = &self.selected;
     }
 
+    fn confirm_window(&mut self, ctx: &egui::Context, c: Confirm) {
+        let (mut done, mut cancel) = (false, false);
+        let m = egui::Modal::new(egui::Id::unique("confirmer")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.label(theme::section(&c.title));
+            ui.add_space(6.0);
+            ui.label(RichText::new(&c.text).color(theme::weak(ui)));
+            ui.add_space(14.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::danger(ui, "", c.button).clicked() { done = true }
+                if theme::tool(ui, "", "Annuler").clicked() { cancel = true }
+            });
+        });
+        if !done { if !cancel && !m.should_close() { self.confirm = Some(c) } return }
+        let mut lib = self.core.lib.lock().unwrap();
+        let msg = match c.act {
+            Act::Delete(ids) => match lib.delete_tracks(&ids) {
+                0 => NO_FOLDER.into(),
+                n => { self.selected.clear(); format!("{} supprimé{}", plural(n, "morceau"), if n > 1 { "s" } else { "" }) }
+            },
+            Act::EmptyTrash => { lib.empty_trash(); "Corbeille vidée".into() }
+            Act::ClearHistory => { lib.clear_history(0); "Historique effacé".into() }
+            Act::KeepBest => {
+                let all: Vec<_> = self.dups.take().unwrap_or_default().iter().map(|g| (g[0].id.clone(), g[1..].iter().map(|t| t.id.clone()).collect::<Vec<_>>())).collect();
+                match lib.keep_all(&all) { 0 => NO_FOLDER.into(), n => format!("{n} fichier{} en double supprimé{}", if n > 1 { "s" } else { "" }, if n > 1 { "s" } else { "" }) }
+            }
+        };
+        drop(lib);
+        self.core.say(msg);
+    }
+
     fn shortcuts_window(&mut self, ctx: &egui::Context) {
         let cmd = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
         let m = egui::Modal::new(egui::Id::unique("raccourcis")).show(ctx, |ui| {
@@ -2857,6 +3190,7 @@ impl App {
                 (format!("{cmd}↑   {cmd}↓"), "Monter / baisser le volume"),
                 ("M".into(), "Couper / rétablir le son"),
                 ("S   R".into(), "Aléatoire / répéter"),
+                ("N".into(), "Page « En lecture »"),
                 ("L   Q".into(), "Paroles / file d'attente"),
                 (format!("{cmd}F"), "Rechercher"),
                 (format!("{cmd}[   ⌫"), "Retour"),
@@ -2923,6 +3257,8 @@ fn duree_longue(sec: i64) -> String {
     let (h, m) = (sec / 3600, sec % 3600 / 60);
     if h >= 48 { format!("{} j {} h", h / 24, h % 24) } else if h > 0 { format!("{h} h {m:02} min") } else { format!("{m} min") }
 }
+
+const NO_FOLDER: &str = "Rien supprimé : le dossier de musique est introuvable ou protégé (disque débranché ?)";
 
 fn plural(n: usize, word: &str) -> String {
     if n <= 1 { format!("{n} {word}") } else if word.ends_with("eau") { format!("{n} {word}x") } else { format!("{n} {word}s") }

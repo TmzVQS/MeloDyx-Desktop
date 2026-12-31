@@ -23,19 +23,46 @@ pub struct Library {
     pub edits: BTreeMap<String, TrackEdit>,
     /// Morceaux supprimés ces 8 derniers jours (transmis aux autres appareils).
     pub deleted: Vec<DeletedTrack>,
+    /// Effacements de l'historique (transmis aux autres appareils).
+    pub cleared: Vec<Cleared>,
+    /// Morceaux par titre, pour retrouver un titre par son contenu sans tout relire (voir [`Library::find_song`]).
+    by_title: std::cell::RefCell<(u64, usize, HashMap<String, Vec<usize>>)>,
     /// Incrémenté à chaque modification (l'interface et la synchronisation s'en servent).
     pub version: u64,
 }
 
 fn write_json<T: Serialize>(path: &Path, v: &T) {
     if let Ok(text) = serde_json::to_vec(v) {
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, text).is_ok() { let _ = std::fs::rename(&tmp, path); }
+        write_file(path, &text);
     }
 }
 
 fn read_json<T: for<'a> Deserialize<'a>>(path: &Path) -> Option<T> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    let data = std::fs::read(path).ok()?;
+    let v = serde_json::from_slice(&data).ok();
+    // Fichier illisible : gardé à côté, sinon le prochain enregistrement l'effacerait pour de bon
+    if v.is_none() { let _ = std::fs::copy(path, path.with_extension("json.abime")); }
+    v
+}
+
+/// Playlists jetées depuis plus de 30 jours : effacées pour de bon. Sans cette marque, un appareil resté éteint tout ce
+/// temps les ramenait.
+fn expire(list: &[Playlist], limit: Millis, tombstones: &mut BTreeMap<String, Millis>) {
+    for p in list.iter().filter(|p| p.deleted_at > 0 && p.deleted_at <= limit) {
+        let t = tombstones.entry(p.id.clone()).or_insert(0);
+        *t = (*t).max(p.deleted_at).max(p.updated);
+    }
+}
+
+/// Un identifiant remplacé par un autre : l'ancien est marqué retiré (sans apparaître dans « Titres retirés »). Sans cette
+/// marque, l'autre appareil le ramenait à la synchronisation suivante, à côté du nouveau : un doublon.
+fn replaced(p: &mut Playlist, old: &HashSet<String>, new: &HashSet<String>) {
+    let now = now_ms();
+    for id in old { p.removed.insert(id.clone()); p.removed_at.insert(id.clone(), now); }
+    for id in new { p.removed.remove(id); p.removed_at.remove(id); }
+    p.removed_entries.retain(|e| !new.contains(&e.id) && !old.contains(&e.id));
+    // Juste plus récente que la copie de l'autre appareil, sans remonter dans la liste
+    p.updated += 1;
 }
 
 impl Library {
@@ -44,13 +71,17 @@ impl Library {
         let _ = std::fs::create_dir_all(&music_dir);
         let all: Vec<Playlist> = read_json(&data_dir.join("playlists.json")).unwrap_or_default();
         let limit = now_ms() - TRASH_DAYS * 86_400_000;
+        let mut tombstones: BTreeMap<String, Millis> = read_json(&data_dir.join("playlists-effacees.json")).unwrap_or_default();
+        expire(&all, limit, &mut tombstones);
         let mut lib = Library {
             tracks: read_json(&data_dir.join("library.json")).unwrap_or_default(),
             playlists: all.iter().filter(|p| p.deleted_at == 0).cloned().collect(),
             trash: all.iter().filter(|p| p.deleted_at > limit).cloned().collect(),
-            tombstones: read_json(&data_dir.join("playlists-effacees.json")).unwrap_or_default(),
+            tombstones,
+            cleared: read_json::<serde_json::Value>(&data_dir.join("historique-efface.json")).map(|v| Cleared::decode(&v)).unwrap_or_default(),
+            by_title: Default::default(),
             stats: read_json::<Vec<PlayStat>>(&data_dir.join("history.json")).unwrap_or_default().into_iter().map(|s| (s.id.clone(), s)).collect(),
-            listens: std::fs::read_to_string(data_dir.join("listens.tsv")).map(|t| parse_tsv(&t)).unwrap_or_default(),
+            listens: std::fs::read(data_dir.join("listens.tsv")).map(|t| parse_tsv(&String::from_utf8_lossy(&t))).unwrap_or_default(),
             edits: read_json(&data_dir.join("track_edits.json")).unwrap_or_default(),
             deleted: merge_deleted(&read_json::<Vec<DeletedTrack>>(&data_dir.join("morceaux-supprimes.json")).unwrap_or_default(), &[], now_ms()),
             data_dir, music_dir, version: 1,
@@ -68,7 +99,7 @@ impl Library {
     }
 
     fn sort_playlists(&mut self) {
-        self.playlists.sort_by(|a, b| b.is_favorites().cmp(&a.is_favorites()).then(b.updated.cmp(&a.updated)));
+        self.playlists.sort_by(|a, b| b.is_favorites().cmp(&a.is_favorites()).then(b.updated.cmp(&a.updated)).then(a.id.cmp(&b.id)));
     }
 
     // ───────────── Enregistrement ─────────────
@@ -87,12 +118,18 @@ impl Library {
     }
 
     pub fn save_history(&mut self) {
-        let mut stats: Vec<&PlayStat> = self.stats.values().collect();
-        stats.sort_by_key(|s| -s.last);
-        write_json(&self.data_dir.join("history.json"), &stats);
+        write_json(&self.data_dir.join("history.json"), &self.sorted_stats());
+        write_json(&self.data_dir.join("historique-efface.json"), &Cleared::encode(&self.cleared));
         let text: String = self.listens.iter().map(tsv_line).collect();
-        let _ = std::fs::write(self.data_dir.join("listens.tsv"), text);
+        write_file(&self.data_dir.join("listens.tsv"), text.as_bytes());
         self.version += 1;
+    }
+
+    /// Totaux dans un ordre fixe (le plus récent d'abord).
+    fn sorted_stats(&self) -> Vec<&PlayStat> {
+        let mut stats: Vec<&PlayStat> = self.stats.values().collect();
+        stats.sort_by(|a, b| b.last.cmp(&a.last).then(a.id.cmp(&b.id)));
+        stats
     }
 
     pub fn save_edits(&mut self) {
@@ -104,29 +141,47 @@ impl Library {
 
     pub fn path_of(&self, t: &LocalTrack) -> PathBuf { self.music_dir.join(&t.file_name) }
     pub fn track(&self, id: &str) -> Option<&LocalTrack> { self.tracks.iter().find(|t| t.id == id) }
-    /// Le fichier d'un titre : par son identifiant, sinon par son contenu (même titre, artiste et durée à 3 s
-    /// près) : un même son n'a pas toujours le même identifiant d'un appareil à l'autre.
+    /// Le fichier d'un titre : par son identifiant, sinon par son contenu (même titre et même version, artiste compatible,
+    /// durée à 3 s près) : un même son n'a pas toujours le même identifiant d'un appareil à l'autre.
     pub fn find_song(&self, s: &Song) -> Option<&LocalTrack> {
-        self.track(&s.id).or_else(|| {
-            if s.title.trim().is_empty() { return None }
-            let (t, a) = (crate::sync::norm(&s.title), crate::sync::norm(&s.artist));
-            self.tracks.iter().find(|x| crate::sync::norm(&x.title) == t && crate::sync::norm(&x.artist) == a
+        if let Some(t) = self.track(&s.id) { return Some(t) }
+        if s.title.trim().is_empty() { return None }
+        let mut m = self.by_title.borrow_mut();
+        if m.0 != self.version || m.1 != self.tracks.len() {
+            let mut by: HashMap<String, Vec<usize>> = HashMap::new();
+            for (i, t) in self.tracks.iter().enumerate() {
+                let k = title_key(&t.title);
+                // Titre corrigé à la main : retrouvé sous les deux
+                if let Some(e) = self.edits.get(&t.file_name).and_then(|e| e.title.as_ref()).map(|e| title_key(e)).filter(|e| *e != k) { by.entry(e).or_default().push(i) }
+                by.entry(k).or_default().push(i);
+            }
+            *m = (self.version, self.tracks.len(), by);
+        }
+        let a = norm(&s.artist);
+        m.2.get(&title_key(&s.title))?.iter().filter_map(|&i| self.tracks.get(i))
+            .find(|x| (related_artists(&norm(&x.artist), &a) || related_artists(&norm(&self.display(x).artist), &a))
                 && ((x.duration_sec - s.dur).abs() <= 3 || x.duration_sec == 0 || s.dur == 0))
-        })
+    }
+    /// Tous mes morceaux par leur contenu (infos du fichier, et infos corrigées à la main), sauf [without].
+    pub fn song_index(&self, without: &HashSet<String>) -> crate::sync::SongIndex {
+        let mut x = crate::sync::SongIndex::default();
+        for t in self.tracks.iter().filter(|t| !without.contains(&t.id)) {
+            x.add_track(t);
+            if self.edits.get(&t.file_name).is_some_and(|e| !e.is_empty()) { let d = self.display(t); x.add(&d.title, &d.artist, d.duration_sec, 0, "") }
+        }
+        x
     }
     /// Les titres de la liste qui ne sont pas sur l'ordinateur (ni par identifiant, ni par contenu).
     pub fn missing(&self, songs: &[Song]) -> Vec<Song> {
-        let idx = crate::sync::SongIndex::new(self.tracks.iter().map(|t| (t.title.as_str(), t.artist.as_str(), t.duration_sec)));
-        let have = self.ids();
         let dead = self.deleted_index();
         // Un titre supprimé ces derniers jours n'est pas retéléchargé automatiquement, sauf si on l'a remis
         // soi-même dans une playlist depuis
-        songs.iter().filter(|s| !have.contains(&s.id) && !idx.has(&s.title, &s.artist, s.dur)
-            && (!dead.covers(&s.id, &s.title, &s.artist, s.dur, 0) || self.readded(&s.id))).cloned().collect()
+        self.missing_any(songs).into_iter().filter(|s| !dead.covers(&s.id, &s.title, &s.artist, s.dur, 0)
+            || dead.only_as_copy(&s.id, &s.title, &s.artist, s.dur, 0) || self.readded(&s.id)).collect()
     }
     /// Demande explicite (un téléphone qui veut ces titres) : seulement ceux qui ne sont pas déjà là.
     pub fn missing_any(&self, songs: &[Song]) -> Vec<Song> {
-        let idx = crate::sync::SongIndex::new(self.tracks.iter().map(|t| (t.title.as_str(), t.artist.as_str(), t.duration_sec)));
+        let idx = self.song_index(&HashSet::new());
         let have = self.ids();
         songs.iter().filter(|s| !have.contains(&s.id) && !idx.has(&s.title, &s.artist, s.dur)).cloned().collect()
     }
@@ -155,46 +210,107 @@ impl Library {
     pub fn display_tracks(&self) -> Vec<LocalTrack> { self.tracks.iter().map(|t| self.display(t)).collect() }
 
     pub fn add_track(&mut self, t: LocalTrack) {
-        self.tracks.retain(|x| x.id != t.id && x.file_name != t.file_name);
+        let name = nfc(&t.file_name);
+        self.tracks.retain(|x| x.id != t.id && nfc(&x.file_name) != name);
         self.tracks.push(t);
         self.save_tracks();
     }
 
-    pub fn delete_tracks(&mut self, ids: &HashSet<String>) {
+    /// Range un fichier complet ([tmp], déjà dans le dossier de musique sous un nom caché) à son nom définitif, et l'ajoute.
+    /// Le même son est arrivé entre-temps (reçu d'un téléphone pendant le téléchargement…) : pas de seconde copie.
+    pub fn store(&mut self, mut t: LocalTrack, tmp: &Path) -> std::io::Result<bool> {
+        if self.has(&t.id) || self.song_index(&HashSet::new()).has_track(&t) {
+            let _ = std::fs::remove_file(tmp);
+            return Ok(false)
+        }
+        t.file_name = self.free_name(&nfc(&t.file_name));
+        if let Err(e) = std::fs::rename(tmp, self.music_dir.join(&t.file_name)) {
+            let _ = std::fs::remove_file(tmp);
+            return Err(e)
+        }
+        // Une ancienne fiche ou une ancienne correction à ce nom (fichier effacé depuis) ne concerne pas ce morceau
+        if self.edits.get(&t.file_name).is_some_and(|e| !e.is_empty()) && !self.tracks.iter().any(|x| x.file_name == t.file_name) {
+            self.set_edit(&t.file_name.clone(), TrackEdit::default());
+        }
+        self.add_track(t);
+        Ok(true)
+    }
+
+    /// Nom libre dans le dossier : « Titre.m4a », sinon « Titre (2).m4a »…
+    fn free_name(&self, name: &str) -> String {
+        let p = Path::new(name);
+        let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let ext = p.extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
+        let known: HashSet<String> = self.tracks.iter().map(|t| nfc(&t.file_name).to_lowercase()).collect();
+        (1..).map(|k| if k == 1 { name.to_string() } else { format!("{stem} ({k}){ext}") })
+            .find(|n| !known.contains(&n.to_lowercase()) && !self.music_dir.join(n).exists()).unwrap()
+    }
+
+    /// Supprime des morceaux, ici et sur les autres appareils à la prochaine synchronisation. Renvoie le nombre supprimé
+    /// (0 si le dossier de musique n'est pas là : disque externe débranché).
+    pub fn delete_tracks(&mut self, ids: &HashSet<String>) -> usize {
+        if !self.music_dir.is_dir() { return 0 }
         let now = now_ms();
-        let gone: Vec<DeletedTrack> = self.tracks.iter().filter(|t| ids.contains(&t.id) && !t.id.starts_with(LOCAL_PREFIX))
-            .map(|t| {
-                let d = self.display(t);
-                let mut g = DeletedTrack { id: t.id.clone(), title: d.title, artist: d.artist, dur: t.duration_sec, at: now };
-                // Doublon retiré (le même son reste) : la suppression ne vaut que pour cet identifiant, sinon elle
-                // effacerait aussi la copie gardée, ici et sur les autres appareils
-                if self.tracks.iter().any(|r| !ids.contains(&r.id) && { let rd = self.display(r); g.covers("", &rd.title, &rd.artist, r.duration_sec, 0) }) {
-                    g.title.clear(); g.artist.clear();
-                }
-                g
-            }).collect();
+        let left = self.song_index(ids);
+        // Doublon retiré (le même son reste) : la suppression ne vaut que pour cet identifiant, sinon elle effacerait aussi la
+        // copie gardée, ici et sur les autres appareils. Un « local:… » en double n'est pas annoncé du tout : ailleurs, cet
+        // identifiant peut être le seul exemplaire.
+        let gone: Vec<DeletedTrack> = self.tracks.iter().filter(|t| ids.contains(&t.id)).filter_map(|t| {
+            let d = self.display(t);
+            let mut g = DeletedTrack { id: t.id.clone(), title: d.title.clone(), artist: d.artist.clone(), dur: t.duration_sec, at: now };
+            if left.has_track(t) || left.has(&d.title, &d.artist, t.duration_sec) {
+                if t.id.starts_with(LOCAL_PREFIX) { return None }
+                g.title.clear(); g.artist.clear();
+            }
+            Some(g)
+        }).collect();
+        let done = self.remove_files(ids);
+        let gone: Vec<DeletedTrack> = gone.into_iter().filter(|g| done.contains(&g.id)).collect();
         self.deleted = merge_deleted(&self.deleted, &gone, now);
         write_json(&self.data_dir.join("morceaux-supprimes.json"), &self.deleted);
-        self.remove_files(ids);
         self.drop_deleted_from_playlists();
         self.save_playlists();
+        done.len()
     }
 
     /// Titres supprimés (ici ou ailleurs) qui traînent dans des playlists : retirés (retrait synchronisé). Sinon ils
     /// restent « à télécharger » et reviennent en double au bout de 8 jours.
     pub fn drop_deleted_from_playlists(&mut self) {
-        let have: HashSet<String> = self.tracks.iter().map(|t| t.id.clone()).collect();
-        let mut dead: std::collections::HashMap<String, Millis> = std::collections::HashMap::new();
+        let have = self.ids();
+        // Un doublon retiré (sans titre) n'est pas un morceau supprimé : sans autre copie ici, la playlist le garde
+        let mut dead: HashMap<String, (Millis, bool)> = HashMap::new();
         for d in self.deleted.iter().filter(|d| !have.contains(&d.id)) {
-            let at = dead.entry(d.id.clone()).or_insert(0);
-            *at = (*at).max(d.at);
+            let e = dead.entry(d.id.clone()).or_insert((0, false));
+            if d.at >= e.0 { *e = (d.at, d.title.is_empty()) }
         }
         if dead.is_empty() { return }
-        // Un titre remis à la main après sa suppression (ajouté plus tard) reste : c'est un choix
-        let todo: Vec<(String, HashSet<String>)> = self.playlists.iter()
-            .map(|p| (p.id.clone(), p.entries.iter().filter(|e| dead.get(&e.id).is_some_and(|&gone| e.at <= gone)).map(|e| e.id.clone()).collect::<HashSet<String>>()))
-            .filter(|(_, ids)| !ids.is_empty()).collect();
-        for (id, ids) in todo { self.remove(&id, &ids) }
+        let mut changed = false;
+        for i in 0..self.playlists.len() {
+            if self.playlists[i].is_smart() { continue }
+            // Un titre remis à la main après sa suppression (ajouté plus tard) reste : c'est un choix
+            let gone: Vec<Entry> = self.playlists[i].entries.iter().filter(|e| dead.get(&e.id).is_some_and(|d| e.at <= d.0)).cloned().collect();
+            if gone.is_empty() { continue }
+            // Doublon supprimé dont l'autre copie est gardée : la playlist pointe vers la copie au lieu de perdre le titre
+            let swaps: HashMap<String, Entry> = gone.iter().filter_map(|e| {
+                let t = self.find_song(&e.song())?;
+                let d = self.display(t);
+                let thumb = if d.thumbnail_url.is_empty() { e.thumb.clone() } else { d.thumbnail_url.clone() };
+                Some((e.id.clone(), Entry { id: d.id, title: d.title, artist: d.artist, dur: d.duration_sec, thumb, at: now_ms() }))
+            }).collect();
+            let drop: HashSet<String> = gone.iter().filter(|e| !swaps.contains_key(&e.id) && !dead[&e.id].1).map(|e| e.id.clone()).collect();
+            let p = &mut self.playlists[i];
+            if !swaps.is_empty() {
+                let mut present: HashSet<String> = p.entries.iter().map(|e| e.id.clone()).collect();
+                p.entries = std::mem::take(&mut p.entries).into_iter().filter_map(|e| match swaps.get(&e.id) {
+                    None => Some(e),
+                    Some(n) => present.insert(n.id.clone()).then(|| n.clone()),
+                }).collect();
+                replaced(p, &swaps.keys().cloned().collect(), &p.entries.iter().map(|e| e.id.clone()).collect());
+                changed = true;
+            }
+            if !drop.is_empty() { remove_entries(p, &drop); p.updated = now_ms().max(p.updated + 1); changed = true }
+        }
+        if changed { self.save_playlists() }
     }
 
     /// Ce morceau a-t-il été supprimé (ici ou sur un autre appareil) ces derniers jours ?
@@ -205,10 +321,18 @@ impl Library {
     /// Pour vérifier beaucoup de morceaux d'un coup (même réponse que `was_deleted`).
     pub fn deleted_index(&self) -> DeletedIndex { DeletedIndex::new(&self.deleted) }
 
-    fn remove_files(&mut self, ids: &HashSet<String>) {
-        for t in self.tracks.iter().filter(|t| ids.contains(&t.id)) { let _ = std::fs::remove_file(self.music_dir.join(&t.file_name)); }
-        self.tracks.retain(|t| !ids.contains(&t.id));
+    /// Efface les fichiers. Celui qui résiste (dossier protégé, fichier ouvert sous Windows) garde sa fiche : sans elle, il
+    /// revenait au passage suivant comme un nouveau morceau, sans son lien YouTube.
+    fn remove_files(&mut self, ids: &HashSet<String>) -> HashSet<String> {
+        if !self.music_dir.is_dir() { return HashSet::new() }
+        let done: HashSet<String> = self.tracks.iter().filter(|t| ids.contains(&t.id)).filter(|t| match std::fs::remove_file(self.music_dir.join(&t.file_name)) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }).map(|t| t.id.clone()).collect();
+        if done.is_empty() { return done }
+        self.tracks.retain(|t| !done.contains(&t.id));
         self.save_tracks();
+        done
     }
 
     pub fn total_bytes(&self) -> i64 { self.tracks.iter().map(|t| t.size_bytes).sum() }
@@ -218,32 +342,130 @@ impl Library {
         // Dossier illisible (disque externe débranché, pas encore monté) : rien n'est retiré de la bibliothèque,
         // sinon tous les morceaux disparaîtraient et reviendraient comme de nouveaux fichiers sans leur lien YouTube
         let Ok(rd) = std::fs::read_dir(&self.music_dir) else { return 0 };
-        let known: HashSet<String> = self.tracks.iter().map(|t| t.file_name.clone()).collect();
+        // Comparés sous une même forme : un disque Mac (HFS+) rend « é » en deux caractères (e + accent). Sans ça, chaque
+        // titre accentué passait pour disparu puis pour un nouveau fichier, et était retéléchargé en « (2) », « (3) »…
+        let known: HashSet<String> = self.tracks.iter().map(|t| nfc(&t.file_name)).collect();
         // Les noms lus une fois dans le dossier : pas d'accès disque par morceau pour savoir s'il est encore là
-        let mut present: HashSet<String> = HashSet::new();
+        let mut present: HashMap<String, String> = HashMap::new();
         let mut added = 0;
+        let mut fresh = vec![];
         for e in rd.flatten() {
             let p = e.path();
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            present.insert(name.clone());
+            let key = nfc(&name);
+            // Sur Mac, les deux formes ouvrent le même fichier : une seule est gardée partout
+            let name = if cfg!(target_os = "macos") { key.clone() } else { name };
+            present.insert(key.clone(), name.clone());
             let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if known.contains(&name) || !AUDIO_EXT.contains(&ext.as_str()) || name.starts_with('.') { continue }
+            if known.contains(&key) || !AUDIO_EXT.contains(&ext.as_str()) || name.starts_with('.') { continue }
             let mut t = read_tags(&p);
             t.id = format!("{LOCAL_PREFIX}{}", hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(name.as_bytes())[..10]));
             t.file_name = name;
             t.added_at = now_ms();
-            self.tracks.push(t);
+            fresh.push(t);
             added += 1;
         }
+        // Aucun de mes fichiers dans le dossier : c'est un disque débranché dont il ne reste que le dossier vide, pas une
+        // bibliothèque effacée fichier par fichier
+        if self.tracks.len() >= 5 && !known.iter().any(|k| present.contains_key(k)) { return 0 }
+        self.tracks.extend(fresh);
         let before = self.tracks.len();
-        self.tracks.retain(|t| present.contains(&t.file_name));
-        if added > 0 || before != self.tracks.len() { self.save_tracks() }
+        let mut renamed = false;
+        self.tracks.retain_mut(|t| match present.get(&nfc(&t.file_name)) {
+            Some(name) => { if *name != t.file_name { t.file_name = name.clone(); renamed = true } true }
+            None => false,
+        });
+        let found = self.restore_ids();
+        if added > 0 || renamed || found > 0 || before != self.tracks.len() { self.save_tracks() }
         added
     }
 
+    /// Fichiers qui ont perdu leur lien YouTube (« local:… ») alors qu'une playlist ou l'historique l'attend encore :
+    /// même nom de fichier, ou même titre et artiste, et durée à 3 s près. Sinon le titre serait retéléchargé en double.
+    fn restore_ids(&mut self) -> usize {
+        if !self.tracks.iter().any(|t| t.id.starts_with(LOCAL_PREFIX)) { return 0 }
+        let mut taken = self.ids();
+        taken.extend(self.deleted.iter().map(|d| d.id.clone()));
+        let mut lost: Vec<Song> = vec![];
+        for s in self.playlists.iter().flat_map(|p| p.entries.iter().map(|e| e.song()))
+            .chain(self.sorted_stats().into_iter().map(|s| Song { id: s.id.clone(), title: s.title.clone(), artist: s.artist.clone(), dur: s.dur, thumb: s.thumb.clone(), ..Default::default() })) {
+            if !s.id.is_empty() && !s.id.starts_with(LOCAL_PREFIX) && !s.title.trim().is_empty() && s.dur > 0 && taken.insert(s.id.clone()) { lost.push(s) }
+        }
+        if lost.is_empty() { return 0 }
+        let song_key = |t: &str, a: &str| format!("{}|{}", nfc(t).to_lowercase(), nfc(a).to_lowercase());
+        let stem = |n: &str| nfc(&Path::new(n).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()).to_lowercase();
+        let copy = regex::Regex::new(r" \(\d{1,3}\)$").unwrap();
+        let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, t) in self.tracks.iter().enumerate().filter(|(_, t)| t.id.starts_with(LOCAL_PREFIX)) {
+            let s = stem(&t.file_name);
+            let base = copy.replace(&s, "").into_owned();
+            if base != s { by_key.entry(base).or_default().push(i) }
+            by_key.entry(s).or_default().push(i);
+            by_key.entry(song_key(&t.title, &t.artist)).or_default().push(i);
+        }
+        let mut n = 0;
+        for s in lost {
+            let keys = [stem(&s.file_name("m4a")), song_key(&s.title, &s.artist)];
+            // Le fichier d'origine (le plus ancien) plutôt qu'une copie numérotée
+            let best = keys.iter().filter_map(|k| by_key.get(k)).flatten().copied()
+                .filter(|&i| self.tracks[i].id.starts_with(LOCAL_PREFIX) && (self.tracks[i].duration_sec - s.dur).abs() <= 3)
+                .min_by_key(|&i| (copy.is_match(&stem(&self.tracks[i].file_name)), self.tracks[i].added_at));
+            let Some(i) = best else { continue };
+            let old = std::mem::replace(&mut self.tracks[i].id, s.id.clone());
+            if self.tracks[i].thumbnail_url.is_empty() { self.tracks[i].thumbnail_url = s.thumb.clone() }
+            self.relink_quiet(&old, &s.id);
+            n += 1;
+        }
+        if n > 0 { self.save_playlists(); self.save_history() }
+        n
+    }
+
+    /// Fichiers sans lien YouTube que l'autre appareil connaît : même fichier, même nom, ou même titre et artiste, et même
+    /// durée. Le lien revient au lieu d'un second exemplaire.
+    pub fn adopt(&mut self, theirs: &[TrackInfo]) -> usize {
+        if !self.tracks.iter().any(|t| t.id.starts_with(LOCAL_PREFIX)) { return 0 }
+        let mut used = self.ids();
+        used.extend(self.deleted.iter().map(|d| d.id.clone()));
+        let song = |t: &str, a: &str| format!("{}|{}", nfc(t).to_lowercase(), nfc(a).to_lowercase());
+        let copy = regex::Regex::new(r" \(\d{1,3}\)$").unwrap();
+        let stem = |n: &str| { let s = nfc(&Path::new(n).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()).to_lowercase(); copy.replace(&s, "").into_owned() };
+        let (mut by_file, mut by_stem, mut by_song): (HashMap<_, Vec<&TrackInfo>>, HashMap<String, Vec<&TrackInfo>>, HashMap<String, Vec<&TrackInfo>>) = Default::default();
+        for t in theirs.iter().filter(|t| !t.id.starts_with(LOCAL_PREFIX) && !used.contains(&t.id)) {
+            if let Some(k) = crate::sync::file_key(t.size, &t.ext) { by_file.entry(k).or_default().push(t) }
+            by_stem.entry(stem(&t.name)).or_default().push(t);
+            if !t.title.is_empty() { by_song.entry(song(&t.title, &t.artist)).or_default().push(t) }
+        }
+        let mut found = vec![];
+        for m in self.tracks.iter().filter(|t| t.id.starts_with(LOCAL_PREFIX)) {
+            let pick = |v: Option<&Vec<&TrackInfo>>, near: i64| v.and_then(|v| v.iter().find(|t| !used.contains(&t.id) && t.dur > 0 && (t.dur - m.duration_sec).abs() <= near).map(|t| (*t).clone()));
+            let Some(t) = pick(crate::sync::file_key(m.size_bytes, &m.ext()).and_then(|k| by_file.get(&k)), 1)
+                .or_else(|| pick(by_stem.get(&stem(&m.file_name)), 3)).or_else(|| pick(by_song.get(&song(&m.title, &m.artist)), 3)) else { continue };
+            used.insert(t.id.clone());
+            found.push((m.id.clone(), t));
+        }
+        self.reconnect(&found.iter().map(|(old, t)| (old.clone(), t.id.clone(), t.thumb.clone().unwrap_or_default())).collect::<Vec<_>>())
+    }
+
+    /// Redonne leur lien YouTube à des fichiers : (ancien identifiant, nouveau, pochette).
+    fn reconnect(&mut self, found: &[(String, String, String)]) -> usize {
+        let mut n = 0;
+        for (old, new, thumb) in found {
+            if self.has(new) { continue }
+            let Some(t) = self.tracks.iter_mut().find(|t| t.id == *old) else { continue };
+            t.id = new.clone();
+            if t.thumbnail_url.is_empty() { t.thumbnail_url = thumb.clone() }
+            self.relink_quiet(old, new);
+            n += 1;
+        }
+        if n > 0 { self.save_tracks(); self.save_playlists(); self.save_history() }
+        n
+    }
+
     pub fn set_edit(&mut self, file_name: &str, mut e: TrackEdit) {
+        for v in [&mut e.title, &mut e.artist, &mut e.album] { *v = v.take().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) }
         e.at = now_ms();
-        if e.title.is_none() && e.artist.is_none() && e.album.is_none() && e.year.is_none() { self.edits.remove(file_name); } else { self.edits.insert(file_name.into(), e); }
+        // Vide : gardée avec sa date (« infos d'origine »), sinon l'ancienne correction revenait de l'autre appareil
+        self.edits.insert(file_name.into(), e);
         self.save_edits();
     }
 
@@ -253,8 +475,10 @@ impl Library {
 
     fn update(&mut self, id: &str, f: impl FnOnce(&mut Playlist)) {
         if let Some(p) = self.playlists.iter_mut().find(|p| p.id == id) {
+            let before = p.updated;
             f(p);
-            p.updated = now_ms();
+            // Toujours plus récente que la version d'avant, même si l'horloge de l'autre appareil avance
+            p.updated = now_ms().max(before + 1);
             self.save_playlists();
         }
     }
@@ -326,11 +550,7 @@ impl Library {
 
     pub fn remove(&mut self, id: &str, ids: &HashSet<String>) {
         self.update(id, |p| {
-            let now = now_ms();
-            let gone: Vec<Entry> = p.entries.iter().filter(|e| ids.contains(&e.id)).cloned().collect();
-            p.entries.retain(|e| !ids.contains(&e.id));
-            for i in ids { p.removed.insert(i.clone()); p.removed_at.insert(i.clone(), now); }
-            for g in gone { if !p.removed_entries.iter().any(|e| e.id == g.id) { p.removed_entries.push(g) } }
+            remove_entries(p, ids);
         });
     }
 
@@ -376,7 +596,7 @@ impl Library {
         if id == FAVORITES_ID { return }
         if let Some(i) = self.playlists.iter().position(|p| p.id == id) {
             let mut p = self.playlists.remove(i);
-            p.deleted_at = now_ms();
+            p.deleted_at = now_ms().max(p.updated + 1);
             p.updated = p.deleted_at;
             self.trash.insert(0, p);
             self.save_playlists();
@@ -386,16 +606,27 @@ impl Library {
     pub fn restore_deleted(&mut self, id: &str) {
         if let Some(i) = self.trash.iter().position(|p| p.id == id) {
             let mut p = self.trash.remove(i);
-            p.deleted_at = 0;
-            p.updated = now_ms();
-            self.playlists.push(p);
+            // La même playlist (même lien) a été réimportée entre-temps : réunies, pas une deuxième
+            if !p.source.is_empty() && let Some(twin) = self.playlists.iter_mut().find(|x| x.source == p.source) {
+                let known: HashSet<String> = twin.entries.iter().map(|e| e.id.clone()).collect();
+                let back: Vec<Entry> = p.entries.drain(..).filter(|e| !known.contains(&e.id)).collect();
+                for e in &back { twin.removed.remove(&e.id); twin.removed_at.remove(&e.id); }
+                twin.removed_entries.retain(|e| !back.iter().any(|b| b.id == e.id));
+                twin.entries.extend(back.into_iter().map(|e| Entry { at: now_ms(), ..e }));
+                twin.updated = now_ms().max(twin.updated + 1);
+                self.tombstones.insert(p.id.clone(), now_ms().max(p.updated));
+            } else {
+                p.deleted_at = 0;
+                p.updated = now_ms().max(p.updated + 1);
+                self.playlists.push(p);
+            }
             self.save_playlists();
         }
     }
 
     pub fn empty_trash(&mut self) -> Vec<Playlist> {
         let gone = std::mem::take(&mut self.trash);
-        for p in &gone { self.tombstones.insert(p.id.clone(), now_ms()); }
+        for p in &gone { self.tombstones.insert(p.id.clone(), now_ms().max(p.updated)); }
         self.save_playlists();
         gone
     }
@@ -410,7 +641,7 @@ impl Library {
             false
         } else {
             let e = Entry::of(s, now_ms());
-            self.update(FAVORITES_ID, |p| { p.entries.insert(0, e); p.removed.remove(&s.id); p.removed_at.remove(&s.id); });
+            self.update(FAVORITES_ID, |p| { p.entries.insert(0, e); p.removed.remove(&s.id); p.removed_at.remove(&s.id); p.removed_entries.retain(|x| x.id != s.id); });
             true
         }
     }
@@ -419,54 +650,42 @@ impl Library {
     /// restent : ce sont d'autres versions), même artiste (ou l'un complète l'autre : « SEGA » / « SEGA 庄司 英徳 »),
     /// durées à 4 s près. Dans chaque groupe, la meilleure copie d'abord : le plus haut débit, puis la plus présente
     /// dans les playlists.
-    pub fn duplicates(&self) -> Vec<Vec<LocalTrack>> {
-        let noise = regex::Regex::new(r"(?i)\s*[(\[][^)\]]*(remaster|official|lyrics?|audio|video|clip|hd|hq)[^)\]]*[)\]]|\s+(feat\.|ft\.|featuring)\s+.*$").unwrap();
-        let mut groups: HashMap<String, Vec<LocalTrack>> = HashMap::new();
-        for t in &self.tracks {
-            let d = self.display(t);
-            // Les parenthèses restantes comptent : « (Arcade Version) » ≠ « (PlayStation2 Version) »
-            let key = norm(&noise.replace_all(&d.title, "").replace(['(', ')', '[', ']'], " "));
-            if key.is_empty() { continue }
-            groups.entry(key).or_default().push(d);
+    pub fn duplicates(&self) -> Vec<Vec<LocalTrack>> { find_duplicates(self.display_tracks(), &self.uses()) }
+
+    /// Nombre de playlists par morceau.
+    pub fn uses(&self) -> HashMap<String, usize> {
+        let mut m = HashMap::new();
+        for p in &self.playlists {
+            for id in p.entries.iter().map(|e| &e.id).collect::<HashSet<_>>() { *m.entry(id.clone()).or_insert(0) += 1 }
         }
-        let artist = |a: &str| a.to_lowercase().trim().to_string();
-        let same_artist = |a: &str, b: &str| {
-            let (x, y) = (artist(a), artist(b));
-            let (s, l) = if x.len() <= y.len() { (x, y) } else { (y, x) };
-            !s.is_empty() && (s == l || l.starts_with(&format!("{s} ")) || l.starts_with(&format!("{s},")) || l.starts_with(&format!("{s} &")) || l.starts_with(&format!("{s}/")))
-        };
-        // Débit réel : celui du fichier, sinon taille / durée (les Opus n'indiquent pas le leur)
-        let kbps = |t: &LocalTrack| if t.bitrate_kbps > 0 { t.bitrate_kbps } else if t.duration_sec > 0 { t.size_bytes * 8 / t.duration_sec / 1000 } else { 0 };
-        let mut out: Vec<Vec<LocalTrack>> = vec![];
-        for (_, same) in groups.into_iter().filter(|(_, v)| v.len() > 1) {
-            let mut used = vec![false; same.len()];
-            for i in 0..same.len() {
-                if used[i] { continue }
-                let mut g = vec![same[i].clone()];
-                used[i] = true;
-                for j in i + 1..same.len() {
-                    if !used[j] && same_artist(&same[i].artist, &same[j].artist) && (same[i].duration_sec - same[j].duration_sec).abs() <= 4 {
-                        used[j] = true;
-                        g.push(same[j].clone());
-                    }
-                }
-                if g.len() > 1 { out.push(g) }
-            }
-        }
-        let uses = |id: &str| self.playlists.iter().filter(|p| p.entries.iter().any(|e| e.id == id)).count();
-        for g in &mut out {
-            for t in g.iter_mut() { t.bitrate_kbps = kbps(t) }
-            g.sort_by(|a, b| b.bitrate_kbps.cmp(&a.bitrate_kbps).then(uses(&b.id).cmp(&uses(&a.id))).then(a.added_at.cmp(&b.added_at)));
-        }
-        out.sort_by(|a, b| a[0].title.to_lowercase().cmp(&b[0].title.to_lowercase()));
-        out
+        m
     }
 
     /// Garde [keep] et supprime les autres copies : leurs places dans les playlists passent à la copie gardée.
-    pub fn keep_only(&mut self, keep: &str, others: &[String]) {
-        for o in others { self.relink(o, keep) }
+    pub fn keep_only(&mut self, keep: &str, others: &[String]) -> usize { self.keep_all(&[(keep.to_string(), others.to_vec())]) }
+
+    /// Pareil pour beaucoup de titres d'un coup : un seul enregistrement à la fin.
+    pub fn keep_all(&mut self, choices: &[(String, Vec<String>)]) -> usize {
+        if !self.music_dir.is_dir() { return 0 }
+        let mut gone = HashSet::new();
+        for (keep, others) in choices {
+            let mut keep = keep.clone();
+            let mut others = others.clone();
+            // La copie gardée n'a plus de lien YouTube mais une autre l'a : elle le reprend, sinon le titre serait
+            // demandé de nouveau, et effacé des autres appareils
+            if keep.starts_with(LOCAL_PREFIX) && let Some(o) = others.iter_mut().find(|o| !o.starts_with(LOCAL_PREFIX)) {
+                for t in &mut self.tracks {
+                    if t.id == keep { t.id = o.clone() } else if t.id == *o { t.id = keep.clone() }
+                }
+                std::mem::swap(&mut keep, o);
+            }
+            for o in &others { self.relink_quiet(o, &keep) }
+            gone.extend(others);
+        }
         self.save_playlists();
-        self.delete_tracks(&others.iter().cloned().collect());
+        self.save_history();
+        self.save_tracks();
+        self.delete_tracks(&gone)
     }
 
     /// Nombre de playlists qui contiennent ce morceau.
@@ -474,19 +693,39 @@ impl Library {
 
     pub fn relink(&mut self, old: &str, new: &str) {
         if old == new { return }
+        self.relink_quiet(old, new);
+        self.save_playlists();
+        self.save_history();
+    }
+
+    /// Sans enregistrer : à faire ensuite par l'appelant.
+    fn relink_quiet(&mut self, old: &str, new: &str) {
+        if old == new { return }
         for p in &mut self.playlists {
+            if !p.entries.iter().any(|e| e.id == old) { continue }
             let has_new = p.entries.iter().any(|e| e.id == new);
-            if has_new { p.entries.retain(|e| e.id != old) } else { for e in &mut p.entries { if e.id == old { e.id = new.into() } } }
+            // Retiré à la main sous le nouvel identifiant : ajouté maintenant, sinon ce retrait l'emporterait à la fusion
+            let again = p.removed.contains(new);
+            if has_new { p.entries.retain(|e| e.id != old) } else {
+                for e in &mut p.entries { if e.id == old { e.id = new.into(); if again { e.at = now_ms() } } }
+            }
+            replaced(p, &HashSet::from([old.to_string()]), &HashSet::from([new.to_string()]));
         }
         if let Some(mut s) = self.stats.remove(old) {
             match self.stats.get_mut(new) {
-                Some(cur) => { cur.n += s.n; cur.first = cur.first.min(s.first); cur.last = cur.last.max(s.last); }
+                Some(cur) => { cur.n += s.n; cur.first = merge::first_of(cur.first, s.first); cur.last = cur.last.max(s.last); }
                 None => { s.id = new.into(); self.stats.insert(new.into(), s); }
             }
         }
         for l in &mut self.listens { if l.id == old { l.id = new.into() } }
-        self.save_playlists();
-        self.save_history();
+    }
+
+    /// Un morceau téléchargé remplace une copie « locale » du même titre dans les playlists et l'historique.
+    pub fn relink_local_copies(&mut self, id: &str) {
+        let Some(t) = self.track(id).cloned() else { return };
+        let old: Vec<String> = self.tracks.iter().filter(|x| x.id.starts_with(LOCAL_PREFIX) && x.id != t.id
+            && same_song((&x.title, &x.artist, x.duration_sec), (&t.title, &t.artist, t.duration_sec), 3)).map(|x| x.id.clone()).collect();
+        for o in old { self.relink(&o, id) }
     }
 
     /// Morceaux d'une playlist intelligente.
@@ -540,9 +779,7 @@ impl Library {
             let _ = std::io::Write::write_all(&mut f, tsv_line(&l).as_bytes());
         }
         self.listens.push(l);
-        let mut stats: Vec<&PlayStat> = self.stats.values().collect();
-        stats.sort_by_key(|s| -s.last);
-        write_json(&self.data_dir.join("history.json"), &stats);
+        write_json(&self.data_dir.join("history.json"), &self.sorted_stats());
         self.version += 1;
     }
 
@@ -567,10 +804,12 @@ impl Library {
             for l in self.listens.iter().filter(|l| l.at >= since) { *removed.entry(l.id.clone()).or_default() += 1 }
             self.listens.retain(|l| l.at < since);
             for (id, n) in removed {
-                if let Some(s) = self.stats.get_mut(&id) { s.n -= n; }
+                let last = self.listens.iter().filter(|l| l.id == id).map(|l| l.at).max();
+                if let Some(s) = self.stats.get_mut(&id) { s.n -= n; if s.last >= since { s.last = last.unwrap_or(s.first) } }
                 if self.stats.get(&id).is_some_and(|s| s.n <= 0) { self.stats.remove(&id); }
             }
         }
+        self.cleared = Cleared::merge(&self.cleared, &[Cleared { from: since.max(0), to: now_ms(), undone: false }]);
         self.save_history();
         gone
     }
@@ -582,73 +821,145 @@ impl Library {
             created: now_ms(), device, prefs,
             playlists: self.playlists.iter().chain(&self.trash).cloned().collect(),
             tombstones: self.tombstones.clone(),
-            stats: self.stats.values().cloned().collect(),
+            stats: self.sorted_stats().into_iter().cloned().collect(),
             listens: self.listens.clone(),
             edits: self.edits.clone(),
             downloads: self.tracks.iter().filter(|t| !t.id.starts_with(LOCAL_PREFIX)).map(|t| (t.id.clone(), t.file_name.clone())).collect(),
             deleted_tracks: self.deleted.clone(),
+            history_cleared: self.cleared.clone(),
             ..Default::default()
         }
     }
 
-    /// Résultat d'une fusion (synchronisation, import fusionné).
+    /// Résultat d'une fusion (synchronisation, import), réuni avec l'état d'ici AU MOMENT de l'enregistrer : l'échange dure
+    /// plusieurs secondes, et un titre ajouté, retiré ou écouté pendant ce temps était perdu.
     pub fn apply(&mut self, m: &Backup) {
+        let merged = Backup::merged(&self.export(None, serde_json::Value::Null), m);
+        self.commit(&merged);
+    }
+
+    /// Enregistre une fusion faite à partir de l'état actuel ([`Library::export`]). Rien n'est réécrit si rien ne change.
+    pub fn commit(&mut self, m: &Backup) {
         let limit = now_ms() - TRASH_DAYS * 86_400_000;
+        let before = (std::mem::take(&mut self.playlists), std::mem::take(&mut self.trash), std::mem::take(&mut self.tombstones));
         self.tombstones = m.tombstones.clone();
-        let alive: Vec<Playlist> = m.playlists.iter().filter(|p| !self.tombstones.contains_key(&p.id)).cloned().collect();
+        // Restaurée après avoir été effacée : elle reste (même règle que merge::playlists)
+        let alive: Vec<Playlist> = m.playlists.iter().filter(|p| self.tombstones.get(&p.id).is_none_or(|t| *t < p.updated)).cloned().collect();
+        expire(&alive, limit, &mut self.tombstones);
         self.trash = alive.iter().filter(|p| p.deleted_at > limit).cloned().collect();
+        self.trash.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at).then(a.id.cmp(&b.id)));
         self.playlists = alive.into_iter().filter(|p| p.deleted_at == 0).collect();
         self.ensure_favorites();
-        self.stats = m.stats.iter().map(|s| (s.id.clone(), s.clone())).collect();
-        self.listens = m.listens.clone();
-        self.edits = m.edits.clone();
+        self.sort_playlists();
+        if before != (self.playlists.clone(), self.trash.clone(), self.tombstones.clone()) { self.save_playlists() }
+        let stats: HashMap<String, PlayStat> = m.stats.iter().map(|s| (s.id.clone(), s.clone())).collect();
+        if stats != self.stats || m.listens != self.listens || m.history_cleared != self.cleared {
+            self.stats = stats;
+            self.listens = m.listens.clone();
+            self.cleared = m.history_cleared.clone();
+            self.save_history();
+        }
+        if m.edits != self.edits { self.edits = m.edits.clone(); self.save_edits() }
         // Morceaux supprimés sur un autre appareil : supprimés ici aussi (s'ils étaient là avant)
-        self.deleted = merge_deleted(&self.deleted, &m.deleted_tracks, now_ms());
-        write_json(&self.data_dir.join("morceaux-supprimes.json"), &self.deleted);
-        let dead = self.deleted_index();
-        let gone: HashSet<String> = self.tracks.iter()
-            .filter(|t| dead.covers(&t.id, &t.title, &t.artist, t.duration_sec, t.added_at))
-            .map(|t| t.id.clone()).collect();
-        if !gone.is_empty() { self.remove_files(&gone) }
+        let deleted = merge_deleted(&self.deleted, &m.deleted_tracks, now_ms());
+        if deleted != self.deleted {
+            self.deleted = deleted;
+            write_json(&self.data_dir.join("morceaux-supprimes.json"), &self.deleted);
+        }
+        let gone = self.deleted_here();
+        if !gone.is_empty() { self.remove_files(&gone); }
         self.drop_deleted_from_playlists();
         // Fichiers retrouvés par leur nom : leur lien YouTube revient
-        for (id, name) in &m.downloads {
-            if let Some(t) = self.tracks.iter_mut().find(|t| &t.file_name == name && t.id.starts_with(LOCAL_PREFIX)) { t.id = id.clone() }
+        if self.tracks.iter().any(|t| t.id.starts_with(LOCAL_PREFIX)) {
+            let dead: HashSet<&str> = self.deleted.iter().map(|d| d.id.as_str()).collect();
+            let by_name: HashMap<String, &str> = m.downloads.iter().filter(|(id, _)| !id.starts_with(LOCAL_PREFIX) && !dead.contains(id.as_str())).map(|(id, n)| (nfc(n), id.as_str())).collect();
+            let found: Vec<(String, String, String)> = self.tracks.iter().filter(|t| t.id.starts_with(LOCAL_PREFIX))
+                .filter_map(|t| Some((t.id.clone(), by_name.get(&nfc(&t.file_name))?.to_string(), String::new()))).collect();
+            self.reconnect(&found);
         }
-        self.save_playlists();
-        self.save_history();
-        self.save_edits();
-        self.save_tracks();
+    }
+
+    /// Mes morceaux visés par une suppression. Retiré ailleurs comme doublon : seulement si l'autre copie est ici aussi
+    /// (avant, un appareil qui n'avait que cet exemplaire perdait le morceau).
+    fn deleted_here(&self) -> HashSet<String> {
+        let dead = self.deleted_index();
+        if dead.is_empty() { return HashSet::new() }
+        let (mut gone, mut copies) = (HashSet::new(), vec![]);
+        for t in &self.tracks {
+            let d = self.display(t);
+            if !dead.covers(&t.id, &t.title, &t.artist, t.duration_sec, t.added_at) && !dead.covers(&t.id, &d.title, &d.artist, t.duration_sec, t.added_at) { continue }
+            if dead.only_as_copy(&t.id, &t.title, &t.artist, t.duration_sec, t.added_at) { copies.push(t) } else { gone.insert(t.id.clone()); }
+        }
+        if !copies.is_empty() {
+            let mut out = gone.clone();
+            out.extend(copies.iter().map(|t| t.id.clone()));
+            let mut kept = self.song_index(&out);
+            for t in copies { if kept.has_track(t) { gone.insert(t.id.clone()); } else { kept.add_track(t) } }
+        }
+        gone
     }
 
     /// Import d'une sauvegarde : fusion (rien n'est perdu) ou restauration (comme sur Android).
     pub fn import(&mut self, b: &Backup, merge_mode: bool, me: Option<DeviceInfo>) {
+        // Ses écoutes doivent revenir, même celles effacées depuis
+        for c in &mut self.cleared { c.undone = true }
         if merge_mode {
             let merged = Backup::merged(&self.export(me, serde_json::Value::Null), b);
-            self.apply(&merged);
+            self.commit(&merged);
         } else {
-            for p in &b.playlists {
-                if p.deleted_at > 0 { continue }
+            let now = now_ms();
+            for p in b.playlists.iter().filter(|p| p.deleted_at == 0) {
+                let cur = self.playlist(&p.id).cloned();
+                let mut m = p.clone();
                 if p.is_favorites() {
-                    let cur = self.playlists.iter().find(|x| x.is_favorites()).cloned().unwrap_or_default();
-                    let mut m = p.clone();
                     let known: HashSet<String> = m.entries.iter().map(|e| e.id.clone()).collect();
-                    m.entries.extend(cur.entries.into_iter().filter(|e| !known.contains(&e.id)));
-                    self.playlists.retain(|x| !x.is_favorites());
-                    self.playlists.push(m);
-                } else {
-                    self.playlists.retain(|x| x.id != p.id);
-                    self.playlists.push(p.clone());
+                    m.entries.extend(cur.iter().flat_map(|c| c.entries.clone()).filter(|e| !known.contains(&e.id)));
                 }
+                // La version de la sauvegarde l'emporte partout, aussi sur les autres appareils : sans date à jour, la
+                // synchronisation suivante remettait l'ancienne (ou effaçait de nouveau une playlist restaurée)
+                m.updated = now.max(self.tombstones.get(&p.id).copied().unwrap_or(0) + 1).max(cur.as_ref().map(|c| c.updated).unwrap_or(0) + 1);
+                let ids: HashSet<String> = m.entries.iter().map(|e| e.id.clone()).collect();
+                for e in &mut m.entries {
+                    if cur.as_ref().is_none_or(|c| c.removed.contains(&e.id)) || m.removed.contains(&e.id) { e.at = m.updated }
+                }
+                m.removed.retain(|i| !ids.contains(i));
+                m.removed_at.retain(|i, _| !ids.contains(i));
+                for e in cur.iter().flat_map(|c| &c.entries).filter(|e| !ids.contains(&e.id)) { m.removed.insert(e.id.clone()); m.removed_at.insert(e.id.clone(), now); }
+                self.playlists.retain(|x| x.id != p.id);
+                self.trash.retain(|x| x.id != p.id);
+                self.tombstones.remove(&p.id);
+                self.playlists.push(m);
             }
-            let (stats, listens) = merge::history(&self.stats.values().cloned().collect::<Vec<_>>(), &self.listens, &b.stats, &b.listens);
+            let (stats, listens) = merge::history(&self.stats.values().cloned().collect::<Vec<_>>(), &self.listens, &b.stats, &b.listens, &self.ids(), &self.cleared);
             self.stats = stats.into_iter().map(|s| (s.id.clone(), s)).collect();
             self.listens = listens;
-            self.edits.extend(b.edits.clone());
+            self.edits.extend(b.edits.iter().map(|(k, e)| (k.clone(), TrackEdit { at: now, ..e.clone() })));
             self.save_playlists();
             self.save_history();
             self.save_edits();
         }
+    }
+}
+
+/// Retire des titres d'une playlist (gardés dans « Titres retirés », retrait daté pour la synchronisation).
+fn remove_entries(p: &mut Playlist, ids: &HashSet<String>) {
+    let now = now_ms();
+    let gone: Vec<Entry> = p.entries.iter().filter(|e| ids.contains(&e.id)).cloned().collect();
+    p.entries.retain(|e| !ids.contains(&e.id));
+    for i in ids { p.removed.insert(i.clone()); p.removed_at.insert(i.clone(), now); }
+    for g in gone { if !p.removed_entries.iter().any(|e| e.id == g.id) { p.removed_entries.push(g) } }
+}
+
+const HIDDEN: &str = ".melodyx-";
+
+/// Nom caché dans le dossier de musique, le temps que le fichier soit complet (la vérification du dossier l'ignore).
+pub fn hidden_name(music_dir: &Path, ext: &str) -> PathBuf { music_dir.join(format!("{HIDDEN}{}.{ext}", new_id())) }
+
+/// Fichiers cachés laissés par une coupure (plus d'une heure).
+pub fn clean_hidden(music_dir: &Path) {
+    for e in std::fs::read_dir(music_dir).into_iter().flatten().flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 3600);
+        if old && e.file_name().to_string_lossy().starts_with(HIDDEN) { let _ = std::fs::remove_file(e.path()); }
     }
 }
 
@@ -664,6 +975,64 @@ fn parse_tsv(text: &str) -> Vec<Listen> {
     }).collect();
     v.sort_by_key(|l| l.at);
     v
+}
+
+/// Les groupes de doublons de [tracks] (voir [Library::duplicates]), sans tenir la bibliothèque pendant le calcul.
+pub fn find_duplicates(tracks: Vec<LocalTrack>, uses: &HashMap<String, usize>) -> Vec<Vec<LocalTrack>> {
+    let noise = regex::Regex::new(r"(?i)\s*[(\[][^)\]]*(remaster|official|lyrics?|audio|video|clip|hd|hq)[^)\]]*[)\]]|\s+(feat\.|ft\.|featuring)\s+.*$").unwrap();
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, d) in tracks.iter().enumerate() {
+        // Les parenthèses restantes comptent : « (Arcade Version) » ≠ « (PlayStation2 Version) »
+        let key = norm(&noise.replace_all(&d.title, "").replace(['(', ')', '[', ']'], " "));
+        if key.is_empty() { continue }
+        groups.entry(key).or_default().push(i);
+    }
+    // Débit réel : celui du fichier, sinon taille / durée (les Opus n'indiquent pas le leur)
+    let kbps = |t: &LocalTrack| if t.bitrate_kbps > 0 { t.bitrate_kbps } else if t.duration_sec > 0 { t.size_bytes * 8 / t.duration_sec / 1000 } else { 0 };
+    let count = |id: &str| uses.get(id).copied().unwrap_or(0);
+    // La meilleure copie d'abord ; à égalité, celle qui a encore son lien YouTube, puis la plus ancienne
+    let better = |a: &LocalTrack, b: &LocalTrack| kbps(b).cmp(&kbps(a)).then(count(&b.id).cmp(&count(&a.id)))
+        .then(a.id.starts_with(LOCAL_PREFIX).cmp(&b.id.starts_with(LOCAL_PREFIX))).then(a.added_at.cmp(&b.added_at)).then(a.id.cmp(&b.id));
+    // Le même fichier sous deux noms (« しずく - Shizuku » et « Shizuku ») : taille et durée identiques
+    let mut parent: Vec<usize> = (0..tracks.len()).collect();
+    fn root(p: &mut [usize], mut i: usize) -> usize { while p[i] != i { p[i] = p[p[i]]; i = p[i] } i }
+    let mut files: HashMap<(i64, String), Vec<usize>> = HashMap::new();
+    for (i, t) in tracks.iter().enumerate() {
+        let Some(k) = crate::sync::file_key(t.size_bytes, &t.ext()) else { continue };
+        let same = files.entry(k).or_default();
+        if let Some(&j) = same.iter().find(|&&j| (tracks[j].duration_sec - t.duration_sec).abs() <= 1) {
+            let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+            parent[a] = b;
+        }
+        same.push(i);
+    }
+    for mut same in groups.into_values().filter(|v| v.len() > 1) {
+        // Comparées à la meilleure : selon l'ordre des fichiers, il fallait parfois nettoyer deux fois
+        same.sort_by(|&a, &b| better(&tracks[a], &tracks[b]));
+        let info: Vec<(String, String)> = same.iter().map(|&i| (norm(&tracks[i].artist), version_of(&tracks[i].title))).collect();
+        let mut used = vec![false; same.len()];
+        for i in 0..same.len() {
+            if used[i] { continue }
+            used[i] = true;
+            for j in i + 1..same.len() {
+                if !used[j] && !info[i].0.is_empty() && !info[j].0.is_empty() && info[i].1 == info[j].1 && related_artists(&info[i].0, &info[j].0)
+                    && (tracks[same[i]].duration_sec - tracks[same[j]].duration_sec).abs() <= 4 {
+                    used[j] = true;
+                    let (a, b) = (root(&mut parent, same[i]), root(&mut parent, same[j]));
+                    parent[b] = a;
+                }
+            }
+        }
+    }
+    let mut by_root: BTreeMap<usize, Vec<LocalTrack>> = BTreeMap::new();
+    for (i, t) in tracks.into_iter().enumerate() { by_root.entry(root(&mut parent, i)).or_default().push(t) }
+    let mut out: Vec<Vec<LocalTrack>> = by_root.into_values().filter(|g| g.len() > 1).collect();
+    for g in &mut out {
+        g.sort_by(better);
+        for t in g.iter_mut() { t.bitrate_kbps = kbps(t) }
+    }
+    out.sort_by(|a, b| a[0].title.to_lowercase().cmp(&b[0].title.to_lowercase()).then(a[0].id.cmp(&b[0].id)));
+    out
 }
 
 /// Infos lues dans un fichier audio (lofty).

@@ -55,7 +55,11 @@ fn open_sink(output: &str) -> Option<rodio::MixerDeviceSink> {
         && let Ok(s) = rodio::DeviceSinkBuilder::from_device(d).and_then(|b| b.open_sink_or_fallback()) {
         return Some(s)
     }
-    rodio::DeviceSinkBuilder::open_default_sink().ok()
+    // La taille de bloc demandée d'office (2048) est refusée par certaines sorties (AirPods : 960 au plus) : une autre est
+    // alors essayée sur la même sortie, au lieu d'afficher « Aucune sortie audio »
+    rodio::cpal::default_host().default_output_device()
+        .and_then(|d| rodio::DeviceSinkBuilder::from_device(d).and_then(|b| b.open_sink_or_fallback()).ok())
+        .or_else(|| rodio::DeviceSinkBuilder::open_default_sink().ok())
 }
 
 pub const EQ_FREQS: [f32; 10] = [32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
@@ -78,6 +82,8 @@ pub struct Player {
     pub sleep_end_of_track: bool,
     pub effects: Arc<Mutex<Effects>>,
     original: Option<Vec<QueueItem>>,
+    /// Élément de la file dont le son est dans la voix active (0 = aucun).
+    loaded: u64,
     fading: Option<(usize, Instant)>,
     gain: f32,
     /// Volume choisi (0 à 1) et coupure du son.
@@ -88,6 +94,8 @@ pub struct Player {
     listened: f64,
     last_pos: f64,
     counted: bool,
+    /// Morceau repris là où il en était, son écoute étant déjà comptée.
+    resumed: bool,
     next_key: u64,
     saved_pos: f64,
     save_path: PathBuf,
@@ -98,7 +106,15 @@ pub struct Player {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Saved { queue: Vec<QueueItem>, index: usize, position: f64, shuffle: bool, repeat: Repeat }
+struct Saved {
+    queue: Vec<QueueItem>, index: usize, position: f64, shuffle: bool, repeat: Repeat,
+    /// Ordre d'avant « Aléatoire » (clés), pour le retrouver après un redémarrage.
+    #[serde(default)]
+    original: Option<Vec<u64>>,
+    /// Écoute déjà comptée : pas une seconde fois à la reprise.
+    #[serde(default)]
+    counted: bool,
+}
 
 impl Player {
     pub fn new(save_path: PathBuf) -> Player { Player::with_output(save_path, "") }
@@ -112,13 +128,15 @@ impl Player {
         let mut p = Player {
             _sink: sink, voices, active: 0, queue: vec![], index: 0, playing: false, loading: false, duration: 0.0, error: None,
             shuffle: false, repeat: Repeat::Off, speed: 1.0, crossfade: 0.0, sleep_at: None, sleep_end_of_track: false,
-            effects: Arc::new(Mutex::new(Effects::default())), original: None, fading: None, gain: 1.0, volume: 1.0, muted: false, output: output.to_string(), listened: 0.0, last_pos: 0.0,
-            counted: false, next_key: 1, saved_pos: 0.0, save_path, last_save: Instant::now(), listen_to_record: None, ended: false,
+            effects: Arc::new(Mutex::new(Effects::default())), original: None, loaded: 0, fading: None, gain: 1.0, volume: 1.0, muted: false, output: output.to_string(), listened: 0.0, last_pos: 0.0,
+            counted: false, resumed: false, next_key: 1, saved_pos: 0.0, save_path, last_save: Instant::now(), listen_to_record: None, ended: false,
         };
         if p.voices.is_empty() { p.error = Some("Aucune sortie audio".into()) }
         if let Some(s) = std::fs::read(&p.save_path).ok().and_then(|d| serde_json::from_slice::<Saved>(&d).ok()) {
             p.next_key = s.queue.iter().map(|q| q.key).max().unwrap_or(0) + 1;
+            p.original = s.original.map(|o| o.iter().filter_map(|k| s.queue.iter().find(|q| q.key == *k).cloned()).collect());
             p.queue = s.queue;
+            p.resumed = s.counted && s.position > 0.0;
             p.index = s.index.min(p.queue.len().saturating_sub(1));
             p.saved_pos = s.position;
             p.shuffle = s.shuffle;
@@ -137,7 +155,8 @@ impl Player {
     }
 
     pub fn position(&self) -> f64 {
-        if self.voices.is_empty() || (!self.playing && self.voices[self.active].empty()) { return self.saved_pos }
+        // Morceau en préparation : sa position de départ, pas celle du morceau d'avant
+        if self.loading || self.voices.is_empty() || (!self.playing && self.voices[self.active].empty()) { return self.saved_pos }
         self.voices[self.active].get_pos().as_secs_f64()
     }
 
@@ -157,6 +176,10 @@ impl Player {
         self.shuffle = shuffled;
         self.queue = items;
         self.index = start;
+        self.saved_pos = 0.0;
+        // Une suite automatique demandée pour la file d'avant ne doit pas s'ajouter à celle-ci
+        self.ended = false;
+        self.resumed = false;
         self.save();
     }
 
@@ -224,14 +247,19 @@ impl Player {
             self.error = Some("Aucune sortie audio : vérifie le son du Mac (Réglages › Son › Sortie audio)".into());
             return
         }
-        let crossfading = self.playing && self.crossfade > 0.0 && index == self.index + 1 && self.position() > 5.0;
+        // Fondu seulement vers le titre qui suit celui qu'on entend. (L'index est déjà passé au nouveau quand on arrive ici : le
+        // comparer donnait toujours « non », et la fin de chaque morceau était coupée net au lieu d'être fondue.)
+        let v = &self.voices[self.active];
+        let crossfading = self.playing && self.crossfade > 0.0 && self.fading.is_none() && !v.empty() && !v.is_paused() && v.get_pos().as_secs_f64() > 5.0
+            && index > 0 && self.queue.get(index - 1).is_some_and(|q| q.key == self.loaded);
         self.index = index;
         self.error = None;
         self.loading = false;
-        self.counted = false;
+        self.counted = std::mem::take(&mut self.resumed) && start_at > 0.0;
         self.listened = 0.0;
         self.last_pos = start_at;
         self.ended = false;
+        self.loaded = 0;
         let file = match File::open(path) { Ok(f) => f, Err(e) => { self.error = Some(e.to_string()); return } };
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
         let decoder = rodio::Decoder::builder().with_data(BufReader::new(file)).with_byte_len(len).with_seekable(true)
@@ -251,6 +279,7 @@ impl Player {
         v.stop();
         v.clear();
         v.append(source);
+        self.loaded = self.queue.get(index).map(|q| q.key).unwrap_or(0);
         self.gain = 10f32.powf(gain_db.clamp(-12.0, 9.0) as f32 / 20.0);
         v.set_volume(if crossfading { 0.0 } else { self.level() });
         v.set_speed(self.speed);
@@ -271,11 +300,14 @@ impl Player {
         self.save();
     }
 
+    pub fn no_output(&self) -> bool { self.voices.is_empty() }
+
     pub fn needs_load(&self) -> bool { self.voices.get(self.active).is_none_or(|v| v.empty()) }
 
     pub fn seek(&mut self, t: f64) {
         if let Some(v) = self.voices.get(self.active) {
             let _ = v.try_seek(Duration::from_secs_f64(t.clamp(0.0, (self.duration - 0.3).max(0.0))));
+            let t = t.clamp(0.0, (self.duration - 0.3).max(0.0));
             self.last_pos = t;
             self.saved_pos = t;
         }
@@ -331,6 +363,17 @@ impl Player {
         for v in &self.voices { v.set_speed(self.speed) }
     }
 
+    /// Le morceau demandé n'est pas encore prêt : l'ancien se tait, la file et la position affichée passent au nouveau.
+    pub fn wait_for(&mut self, start_at: f64, autoplay: bool, hush: bool) {
+        if hush { for v in &self.voices { v.stop() } self.fading = None }
+        self.loading = true;
+        self.ended = false;
+        self.playing = autoplay;
+        self.error = None;
+        self.saved_pos = start_at;
+        self.duration = self.current().map(|c| c.song.dur as f64).unwrap_or(0.0);
+    }
+
     pub fn stop(&mut self) {
         for v in &self.voices { v.stop() }
         self.playing = false;
@@ -339,7 +382,8 @@ impl Player {
     /// À appeler régulièrement : écoute comptée, fondu, fin de morceau, minuterie.
     /// Renvoie `Some(index)` quand il faut charger un autre morceau.
     pub fn tick(&mut self) -> Option<usize> {
-        if !self.playing || self.voices.is_empty() { return None }
+        // Morceau suivant pas encore arrivé : on l'attend (avant, le silence passait pour une fin de morceau et il était sauté)
+        if self.loading || !self.playing || self.voices.is_empty() { return None }
         let pos = self.position();
         let d = pos - self.last_pos;
         if d > 0.0 && d < 2.0 { self.listened += d }
@@ -359,30 +403,36 @@ impl Player {
         if let Some(t) = self.sleep_at && Instant::now() >= t { self.sleep_at = None; self.pause(); return None }
         if self.last_save.elapsed() > Duration::from_secs(10) { self.saved_pos = pos; self.save() }
         // Fondu : on lance le suivant un peu avant la fin
-        if self.crossfade > 0.0 && self.fading.is_none() && self.duration > (self.crossfade * 2.0) as f64 && self.duration - pos <= self.crossfade as f64
-            && self.repeat != Repeat::One && self.index + 1 < self.queue.len() && !self.sleep_end_of_track {
+        if self.crossfade > 0.0 && self.fading.is_none() && self.duration > (self.crossfade * 2.0) as f64 && (self.duration - pos) / self.speed.max(0.1) as f64 <= self.crossfade as f64
+            && self.repeat != Repeat::One && self.index + 1 < self.queue.len() && !self.sleep_end_of_track && pos > 5.0 {
             return Some(self.index + 1);
         }
         if self.voices[self.active].empty() {
-            if self.sleep_end_of_track { self.sleep_end_of_track = false; self.playing = false; return None }
+            // Fini : la prochaine lecture repart du début, pas des dernières secondes
+            self.saved_pos = 0.0;
+            if self.sleep_end_of_track { self.sleep_end_of_track = false; self.playing = false; self.save(); return None }
             if self.repeat == Repeat::One { return Some(self.index) }
             if self.index + 1 < self.queue.len() { return Some(self.index + 1) }
             if self.repeat == Repeat::All && !self.queue.is_empty() { return Some(0) }
             self.playing = false;
             self.ended = true;
+            self.save();
         }
         None
     }
 
     pub fn save(&mut self) {
         self.last_save = Instant::now();
-        let s = Saved { queue: self.queue.iter().rev().take(500).rev().cloned().collect(), index: self.index.min(self.queue.len().saturating_sub(1)),
-                        position: self.saved_pos, shuffle: self.shuffle, repeat: self.repeat };
-        if let Ok(d) = serde_json::to_vec(&s) { let _ = std::fs::write(&self.save_path, d); }
+        // 500 titres au plus, autour de celui en cours (avant : les 500 derniers, mais avec l'index de la file entière)
+        let from = self.index.saturating_sub(100).min(self.queue.len().saturating_sub(500));
+        let queue: Vec<QueueItem> = self.queue.iter().skip(from).take(500).cloned().collect();
+        let s = Saved { index: (self.index - from.min(self.index)).min(queue.len().saturating_sub(1)), queue, position: self.saved_pos, shuffle: self.shuffle, repeat: self.repeat,
+                        original: self.original.as_ref().map(|o| o.iter().map(|q| q.key).collect()), counted: self.counted };
+        if let Ok(d) = serde_json::to_vec(&s) { crate::model::write_file(&self.save_path, &d); }
     }
 
     pub fn relink(&mut self, old: &str, new: &str) {
-        for q in &mut self.queue { if q.song.id == old { q.song.id = new.into() } }
+        for q in self.queue.iter_mut().chain(self.original.iter_mut().flatten()) { if q.song.id == old { q.song.id = new.into() } }
     }
 
     pub fn restore_position(&self) -> f64 { self.saved_pos }
@@ -560,5 +610,60 @@ mod tests {
         assert!(!p.muted && p.level() > 0.6);
         p.set_volume(3.0);
         assert_eq!(p.volume, 1.0);
+    }
+
+    fn chanson(i: usize) -> Song { Song { id: format!("id{i}"), title: format!("T{i}"), artist: "A".into(), dur: 12, ..Default::default() } }
+
+    #[test]
+    fn longue_file_gardee_au_bon_titre() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("file.json");
+        let mut p = Player::new(f.clone());
+        p.set_queue((0..900).map(chanson).collect(), 50, false);
+        assert_eq!(Player::new(f.clone()).current().unwrap().song.id, "id50", "avant : id550");
+        p.index = 880; p.save();
+        assert_eq!(Player::new(f.clone()).current().unwrap().song.id, "id880");
+        // « Aléatoire » coupé après un redémarrage : l'ordre d'origine revient
+        p.set_queue((0..30).map(chanson).collect(), 3, true);
+        let mut q = Player::new(f);
+        q.toggle_shuffle();
+        assert_eq!(q.queue.iter().map(|x| x.song.id.clone()).collect::<Vec<_>>(), (0..30).map(|i| format!("id{i}")).collect::<Vec<_>>());
+        assert_eq!(q.current().unwrap().song.id, "id3");
+    }
+
+    /// Vraie sortie audio, volume à zéro (cargo test --release fondu -- --ignored).
+    #[test]
+    #[ignore]
+    fn fondu_enchaine_et_fin_de_file() {
+        let d = tempfile::tempdir().unwrap();
+        let son = d.path().join("s.wav");
+        let mut w = Vec::new();
+        let n: u32 = 44100 * 2 * 12;
+        w.extend(b"RIFF"); w.extend((36 + n).to_le_bytes()); w.extend(b"WAVEfmt "); w.extend(16u32.to_le_bytes()); w.extend(1u16.to_le_bytes()); w.extend(1u16.to_le_bytes());
+        w.extend(44100u32.to_le_bytes()); w.extend(88200u32.to_le_bytes()); w.extend(2u16.to_le_bytes()); w.extend(16u16.to_le_bytes()); w.extend(b"data"); w.extend(n.to_le_bytes());
+        w.extend(vec![0u8; n as usize]);
+        std::fs::write(&son, w).unwrap();
+        let mut p = Player::new(d.path().join("file.json"));
+        assert!(!p.no_output());
+        p.set_volume(0.0);
+        p.crossfade = 3.0;
+        p.set_queue(vec![chanson(0), chanson(1)], 0, false);
+        p.load(0, &son, 0.0, 6.0, true);
+        std::thread::sleep(Duration::from_millis(300));
+        let t0 = Instant::now();
+        let (mut fondu, mut debut) = (false, 0.0);
+        while !p.ended && t0.elapsed().as_secs() < 25 {
+            if let Some(i) = p.tick() {
+                debut = t0.elapsed().as_secs_f64();
+                p.index = i; // comme l'appli, avant de charger
+                p.load(i, &son, 0.0, 0.0, true);
+                fondu = p.fading.is_some() && !p.voices[0].empty();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(debut < 3.6, "lancé avant la fin : {debut}");
+        assert!(fondu, "l'ancien titre continue pendant le fondu");
+        assert!(p.ended && p.listen_to_record.is_some());
+        assert_eq!(p.restore_position(), 0.0, "relancer repart du début");
     }
 }

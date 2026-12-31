@@ -52,6 +52,9 @@ pub fn safe_stem(raw: &str, fallback: &str) -> String {
     let mut safe: String = base.chars().map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { ' ' } else { c }).collect();
     safe = safe.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut safe: String = safe.chars().take(120).collect();
+    // Un nom de fichier fait 255 octets au plus, et un caractère japonais en prend 3 : un titre de 90 caractères suffisait
+    // à faire échouer le téléchargement ou la réception
+    while safe.len() > 200 { safe.pop(); }
     while safe.ends_with(['.', ' ']) { safe.pop(); }
     while safe.starts_with('.') { safe.remove(0); }
     let upper = safe.split('.').next().unwrap_or("").trim().to_uppercase();
@@ -277,6 +280,34 @@ pub struct TrackEdit {
     pub at: Millis,
 }
 
+impl TrackEdit {
+    /// Infos d'origine remises (gardée avec sa date, sinon l'ancienne correction revenait de l'autre appareil).
+    pub fn is_empty(&self) -> bool { self.title.is_none() && self.artist.is_none() && self.album.is_none() && self.year.is_none() }
+}
+
+/// Effacement de l'historique (de `from` à `to`, date de l'effacement) : transmis aux autres appareils, sinon les écoutes
+/// effacées ici en revenaient à la synchronisation suivante. Format : `[from, to]`, ou `[from, to, 1]` si annulé.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cleared { pub from: Millis, pub to: Millis, pub undone: bool }
+
+impl Cleared {
+    pub fn has(&self, at: Millis) -> bool { !self.undone && at >= self.from && at <= self.to }
+    pub fn encode(l: &[Cleared]) -> serde_json::Value {
+        l.iter().map(|c| if c.undone { serde_json::json!([c.from, c.to, 1]) } else { serde_json::json!([c.from, c.to]) }).collect::<Vec<_>>().into()
+    }
+    pub fn decode(v: &serde_json::Value) -> Vec<Cleared> {
+        v.as_array().into_iter().flatten().filter_map(|p| {
+            let (from, to) = (p.get(0)?.as_i64()?, p.get(1)?.as_i64()?);
+            (to >= from).then(|| Cleared { from, to, undone: p.get(2).and_then(|x| x.as_i64()) == Some(1) })
+        }).collect()
+    }
+    pub fn merge(a: &[Cleared], b: &[Cleared]) -> Vec<Cleared> {
+        let mut out: BTreeMap<(Millis, Millis), bool> = BTreeMap::new();
+        for c in a.iter().chain(b) { *out.entry((c.to, c.from)).or_insert(false) |= c.undone }
+        out.into_iter().map(|((to, from), undone)| Cleared { from, to, undone }).collect()
+    }
+}
+
 /// Un morceau enregistré sur l'ordinateur.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -338,6 +369,7 @@ impl LocalTrack {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TrackInfo {
     pub id: String,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub size: i64,
@@ -364,6 +396,14 @@ pub struct TrackInfo {
 }
 
 impl TrackInfo {
+    /// Liste reçue d'un autre appareil : une fiche abîmée ou incomplète est ignorée au lieu de faire échouer toute la synchronisation.
+    pub fn list(data: &[u8]) -> Option<Vec<TrackInfo>> {
+        let v: Vec<serde_json::Value> = serde_json::from_slice(data).ok()?;
+        Some(v.into_iter().filter_map(|x| serde_json::from_value::<TrackInfo>(x).ok()).filter(|t| !t.id.is_empty()).map(|mut t| {
+            if t.ext.is_empty() { t.ext = std::path::Path::new(&t.name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default() }
+            t
+        }).collect())
+    }
     pub fn of(t: &LocalTrack) -> TrackInfo {
         TrackInfo {
             id: t.id.clone(), name: t.file_name.clone(), size: t.size_bytes, title: t.title.clone(), artist: t.artist.clone(),
@@ -397,34 +437,85 @@ pub fn new_id() -> String {
     format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 
-/// Pour comparer des titres : minuscules, sans accents, sans « (Remastered) » ni ponctuation.
-pub fn norm(s: &str) -> String {
-    let lower = s.to_lowercase();
-    let mut out = String::new();
-    let mut depth = 0;
-    for c in lower.chars() {
-        match c {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth = (depth - 1).max(0),
-            _ if depth > 0 => {}
-            _ => out.push(strip_accent(c)),
-        }
-    }
-    out.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+/// Lettres accentuées en un seul caractère : les disques Mac les rendent en deux (lettre + accent).
+pub fn nfc(s: &str) -> String { use unicode_normalization::UnicodeNormalization; s.nfc().collect() }
+
+/// Minuscules, sans accents, caractères « pleine largeur » japonais ramenés aux ordinaires.
+fn fold(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    if s.is_ascii() { return s.to_ascii_lowercase() }
+    s.to_lowercase().nfd().filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .map(|c| if ('\u{ff01}'..='\u{ff5e}').contains(&c) { char::from_u32(c as u32 - 0xfee0).unwrap_or(c) } else { c })
+        .nfc().collect::<String>().to_lowercase()
 }
 
-fn strip_accent(c: char) -> char {
-    match c {
-        'à' | 'á' | 'â' | 'ä' | 'ã' | 'å' => 'a',
-        'ç' => 'c',
-        'è' | 'é' | 'ê' | 'ë' => 'e',
-        'ì' | 'í' | 'î' | 'ï' => 'i',
-        'ñ' => 'n',
-        'ò' | 'ó' | 'ô' | 'ö' | 'õ' => 'o',
-        'ù' | 'ú' | 'û' | 'ü' => 'u',
-        'ý' | 'ÿ' => 'y',
-        c => c,
+fn words(s: &str) -> String { s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ") }
+
+/// Pour comparer des titres : minuscules, sans accents, sans « (Remastered) » ni ponctuation.
+pub fn norm(s: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0;
+    for c in fold(s).chars() {
+        match c {
+            '(' | '[' => { depth += 1; out.push(' ') }
+            ')' | ']' => depth = (depth - 1).max(0),
+            _ if depth > 0 => {}
+            _ => out.push(c),
+        }
     }
+    words(&out)
+}
+
+/// Mots qui désignent un autre enregistrement (« (Instrumental) », « (Live) », « (Japanese Version) »…).
+const VERSION_WORDS: [&str; 32] = [
+    "live", "concert", "unplugged", "instrumental", "karaoke", "remix", "rmx", "acoustic", "acoustique",
+    "acapella", "cappella", "demo", "sped", "slowed", "nightcore", "reverb", "orchestral", "orchestra", "piano", "8d",
+    "english", "japanese", "korean", "spanish", "french", "german", "italian", "chinese",
+    "anglais", "francais", "japonais", "espagnol",
+];
+
+/// La version dite entre parenthèses, que [`norm`] retire : « Titre (Live) » → « live », « Titre (2011 Remaster) » → «  ».
+/// Sans elle, un instrumental de la même durée passait pour le même morceau : jamais téléchargé, ou effacé comme doublon.
+pub fn version_of(title: &str) -> String {
+    use std::sync::LazyLock;
+    static BRACKETS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[(\[](.*?)[)\]]").unwrap());
+    static PARTS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\b(?:part|pt|partie|vol|volume|chapter|chapitre|act|acte)\s+([0-9]+|[ivx]+)\b").unwrap());
+    if !title.contains(['(', '[', '（', '［']) { return String::new() }
+    let t = fold(title);
+    let mut found = BTreeSet::new();
+    for m in BRACKETS.captures_iter(&t) {
+        let inner = words(&m[1]);
+        for w in inner.split(' ') {
+            // « anglaise », « française »… : le même mot
+            let w = match w { "anglaise" => "anglais", "francaise" => "francais", "japonaise" => "japonais", "espagnole" => "espagnol", "instrumentale" => "instrumental", w => w };
+            if VERSION_WORDS.contains(&w) { found.insert(w.to_string()); }
+        }
+        for p in PARTS.captures_iter(&inner) { found.insert(format!("partie {}", &p[1])); }
+    }
+    found.into_iter().collect::<Vec<_>>().join(" ")
+}
+
+/// Titre simplifié + version : ce qui désigne un enregistrement.
+pub fn title_key(title: &str) -> String {
+    let mut n = norm(title);
+    if n.is_empty() { n = words(&fold(title)) }
+    let v = version_of(title);
+    if v.is_empty() { n } else { format!("{n}#{v}") }
+}
+
+/// Artistes compatibles (déjà passés par [`norm`]) : identiques, ou l'un contient l'autre en mots entiers
+/// (« André Rieu » et « André Rieu, Johann Strauss Orchestra »).
+pub fn related_artists(x: &str, y: &str) -> bool {
+    if x == y { return true }
+    if x.is_empty() || y.is_empty() { return false }
+    let (p, q) = (format!(" {x} "), format!(" {y} "));
+    p.contains(&q) || q.contains(&p)
+}
+
+/// Le même morceau : même titre et même version, artiste compatible, durée à [tolerance] s près.
+pub fn same_song(a: (&str, &str, i64), b: (&str, &str, i64), tolerance: i64) -> bool {
+    !a.0.trim().is_empty() && title_key(a.0) == title_key(b.0) && related_artists(&norm(a.1), &norm(b.1))
+        && (a.2 == 0 || b.2 == 0 || (a.2 - b.2).abs() <= tolerance)
 }
 
 /// Premier artiste d'une liste « A, B & C feat. D ».
@@ -505,7 +596,7 @@ impl DeletedTrack {
     /// Ce morceau (identifiant, ou même titre, artiste et durée à 3 s près), s'il était là avant la suppression.
     pub fn covers(&self, id: &str, title: &str, artist: &str, dur: i64, added: Millis) -> bool {
         if added >= self.at { return false }
-        id == self.id || (!self.title.is_empty() && norm(title) == norm(&self.title) && norm(artist) == norm(&self.artist)
+        id == self.id || (!self.title.is_empty() && title_key(title) == title_key(&self.title) && norm(artist) == norm(&self.artist)
             && (dur == 0 || self.dur == 0 || (dur - self.dur).abs() <= 3))
     }
 }
@@ -516,21 +607,34 @@ impl DeletedTrack {
 pub struct DeletedIndex {
     by_id: std::collections::HashMap<String, Millis>,
     by_key: std::collections::HashMap<String, Vec<(Millis, i64)>>,
+    /// Doublons retirés (sans titre) : la suppression ne vaut que si une autre copie est là.
+    copies: std::collections::HashMap<String, Millis>,
 }
 
 impl DeletedIndex {
     pub fn new(list: &[DeletedTrack]) -> Self {
         let mut by_id: std::collections::HashMap<String, Millis> = std::collections::HashMap::new();
         let mut by_key: std::collections::HashMap<String, Vec<(Millis, i64)>> = std::collections::HashMap::new();
+        let mut copies: std::collections::HashMap<String, Millis> = std::collections::HashMap::new();
         for d in list {
+            if d.title.is_empty() { let c = copies.entry(d.id.clone()).or_insert(Millis::MIN); *c = (*c).max(d.at) }
             let at = by_id.entry(d.id.clone()).or_insert(Millis::MIN);
             *at = (*at).max(d.at);
             if !d.title.is_empty() { by_key.entry(Self::key(&d.title, &d.artist)).or_default().push((d.at, d.dur)) }
         }
-        DeletedIndex { by_id, by_key }
+        DeletedIndex { by_id, by_key, copies }
     }
 
-    fn key(title: &str, artist: &str) -> String { format!("{}\u{1}{}", norm(title), norm(artist)) }
+    pub fn is_empty(&self) -> bool { self.by_id.is_empty() }
+
+    /// Supprimé seulement comme doublon : à n'effacer ici que si une autre copie du même son y est aussi.
+    pub fn only_as_copy(&self, id: &str, title: &str, artist: &str, dur: i64, added: Millis) -> bool {
+        let Some(&c) = self.copies.get(id) else { return false };
+        added < c && self.by_id.get(id) == Some(&c)
+            && !self.by_key.get(&Self::key(title, artist)).is_some_and(|v| v.iter().any(|&(at, d)| added < at && (dur == 0 || d == 0 || (dur - d).abs() <= 3)))
+    }
+
+    fn key(title: &str, artist: &str) -> String { format!("{}\u{1}{}", title_key(title), norm(artist)) }
 
     pub fn covers(&self, id: &str, title: &str, artist: &str, dur: i64, added: Millis) -> bool {
         if self.by_id.get(id).is_some_and(|&at| added < at) { return true }
@@ -544,12 +648,19 @@ impl DeletedIndex {
 pub fn merge_deleted(a: &[DeletedTrack], b: &[DeletedTrack], now: Millis) -> Vec<DeletedTrack> {
     let limit = now - DELETED_DAYS * 86_400_000;
     let mut out: Vec<DeletedTrack> = Vec::new();
+    let mut place: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for d in a.iter().chain(b) {
         if d.at < limit || d.id.is_empty() { continue }
-        match out.iter_mut().find(|x| x.id == d.id) {
-            Some(x) => if d.at > x.at { *x = d.clone() },
-            None => out.push(d.clone()),
+        match place.get(&d.id) {
+            Some(&i) => if d.at > out[i].at { out[i] = d.clone() },
+            None => { place.insert(d.id.clone(), out.len()); out.push(d.clone()) }
         }
     }
     out
+}
+
+/// Écrit un fichier d'un coup (à côté, puis mis à la place) : une coupure pendant l'écriture ne le laisse jamais à moitié vide.
+pub fn write_file(path: &std::path::Path, data: &[u8]) -> bool {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, data).is_ok() && std::fs::rename(&tmp, path).is_ok()
 }

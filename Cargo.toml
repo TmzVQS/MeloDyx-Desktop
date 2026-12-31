@@ -1,6 +1,6 @@
 [package]
 name = "melodyx"
-version = "1.0.43"
+version = "1.0.45"
 edition = "2024"
 
 [dependencies]
@@ -12,7 +12,7 @@ directories = "6.0.0"
 eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
 egui = { version = "0.38.0", features = ["monochrome_emoji_fonts"] }
 egui-phosphor = { version = "0.15", features = ["fill"] }
-egui_extras = { version = "0.38.0", features = ["image", "http"] }
+egui_extras = { version = "0.38.0", features = ["image"] }
 gethostname = "1.1.0"
 hex = "0.4.3"
 hmac = "0.13.0"
@@ -31,6 +31,7 @@ serde_json = "1.0.157"
 sha2 = "0.11.3"
 souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
 tiny_http = "0.12.0"
+unicode-normalization = "0.1.26"
 ureq = "3.6.0"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 

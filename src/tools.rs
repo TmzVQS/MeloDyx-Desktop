@@ -50,7 +50,21 @@ impl Tools {
     }
 
     pub fn ytdlp(&self) -> PathBuf {
-        if cfg!(windows) { self.dir.join("yt-dlp").join("yt-dlp.exe") } else { self.dir.join(exe("yt-dlp")) }
+        if cfg!(windows) { return self.dir.join("yt-dlp").join("yt-dlp.exe") }
+        // Version « dossier » ; à défaut, l'ancien fichier unique (avant 1.0.44)
+        self.ytdlp_folders().pop().unwrap_or_else(|| self.dir.join("yt-dlp"))
+    }
+    /// Mac et Linux : yt-dlp en dossier, un par mise à jour. Le fichier unique se redécompressait à chaque lancement
+    /// (3,7 s contre 0,24 s sur un Mac mini), avant même de contacter YouTube.
+    fn ytdlp_root(&self) -> PathBuf { self.dir.join("yt-dlp-dossier") }
+    /// Programmes installés, du plus ancien au plus récent (les dossiers portent leur date d'installation).
+    fn ytdlp_folders(&self) -> Vec<PathBuf> {
+        let name = platform().0;
+        let mut v: Vec<PathBuf> = std::fs::read_dir(self.ytdlp_root()).into_iter().flatten().flatten().map(|e| e.path())
+            .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().chars().all(|c| c.is_ascii_digit())))
+            .map(|p| p.join(name)).filter(|p| p.exists()).collect();
+        v.sort();
+        v
     }
     pub fn ffmpeg(&self) -> PathBuf { self.dir.join(exe("ffmpeg")) }
     pub fn ffprobe(&self) -> PathBuf { self.dir.join(exe("ffprobe")) }
@@ -153,7 +167,7 @@ impl Tools {
         let stamp = self.dir.join("yt-dlp.verifie");
         let fresh = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok()
             .and_then(|t| t.elapsed().ok()).is_some_and(|e| e.as_secs() < 86_400);
-        if !self.ytdlp().exists() || !fresh {
+        if !self.ytdlp().exists() || !fresh || (!cfg!(windows) && self.ytdlp_folders().is_empty()) {
             progress("Mise à jour de yt-dlp…".into());
             if cfg!(windows) {
                 self.update_ytdlp_folder(ytdlp)?;
@@ -162,13 +176,10 @@ impl Tools {
                 let _ = std::fs::remove_file(self.dir.join("yt-dlp.exe"));
                 return Ok(());
             }
-            let tmp = self.dir.join(exe("yt-dlp.nouveau"));
-            if download(&format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{ytdlp}"), &tmp).is_ok() {
-                // Sous Windows, un yt-dlp en cours d'utilisation ne peut pas être remplacé : nouvel essai plus tard
-                if std::fs::rename(&tmp, self.ytdlp()).is_ok() { let _ = std::fs::write(&stamp, b""); } else { let _ = std::fs::remove_file(&tmp); }
-                if !self.ytdlp().exists() { anyhow::bail!("yt-dlp n'a pas pu être installé"); }
-            } else if !self.ytdlp().exists() {
-                anyhow::bail!("yt-dlp n'a pas pu être téléchargé");
+            match self.update_ytdlp_dated(ytdlp) {
+                Ok(()) => { let _ = std::fs::write(&stamp, b""); }
+                Err(e) if !self.ytdlp().exists() => return Err(e.context("yt-dlp n'a pas pu être installé")),
+                Err(e) => eprintln!("yt-dlp non mis à jour : {e}"), // la version en place reste utilisable
             }
         }
         #[cfg(target_os = "macos")]
@@ -190,6 +201,43 @@ impl Tools {
         let ok = self.ensure(&|_| {}).is_ok();
         *last = Some(std::time::Instant::now());
         ok
+    }
+
+    /// Mac et Linux : dernière version extraite à côté, vérifiée (empreinte, puis un lancement), et seulement ensuite
+    /// mise en service. La précédente reste sur le disque : un téléchargement en cours s'en sert encore.
+    fn update_ytdlp_dated(&self, name: &str) -> anyhow::Result<()> {
+        use sha2::Digest;
+        let base = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
+        let sums = ureq::get(format!("{base}/SHA2-256SUMS")).header("User-Agent", UA).call()?.body_mut().read_to_string()?;
+        let root = self.ytdlp_root();
+        // Déjà la dernière version : rien à télécharger
+        if self.ytdlp_folders().last().and_then(|p| std::fs::read_to_string(p.with_file_name("SHA2-256SUMS")).ok()).is_some_and(|s| s == sums) { return Ok(()) }
+        let asset = format!("{name}.zip");
+        let wanted = sums.lines().find_map(|l| { let mut w = l.split_whitespace(); let h = w.next()?; (w.next()? == asset).then(|| h.to_lowercase()) })
+            .ok_or_else(|| anyhow::anyhow!("{asset} absent de la dernière version"))?;
+        std::fs::create_dir_all(&root)?;
+        let (zip, fresh) = (root.join("archive.zip"), root.join("extraction"));
+        let _ = std::fs::remove_dir_all(&fresh);
+        let r = (|| -> anyhow::Result<()> {
+            download(&format!("{base}/{asset}"), &zip)?;
+            anyhow::ensure!(hex::encode(sha2::Sha256::digest(std::fs::read(&zip)?)) == wanted, "archive abîmée");
+            // `extract` garde les droits d'exécution et les liens symboliques
+            zip::ZipArchive::new(std::fs::File::open(&zip)?)?.extract(&fresh)?;
+            // Premier lancement ici : macOS vérifie le programme (plusieurs secondes), autant ne pas le faire subir à l'écoute
+            let out = command(fresh.join(name)).arg("--version").output()?;
+            anyhow::ensure!(out.status.success() && out.stdout.starts_with(b"20"), "yt-dlp ne démarre pas");
+            std::fs::write(fresh.join("SHA2-256SUMS"), &sums)?;
+            std::fs::rename(&fresh, root.join(crate::model::now_ms().to_string()))?;
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&zip);
+        let _ = std::fs::remove_dir_all(&fresh);
+        r?;
+        let mut all = self.ytdlp_folders();
+        all.truncate(all.len().saturating_sub(2));
+        for p in all { if let Some(d) = p.parent() { let _ = std::fs::remove_dir_all(d); } }
+        let _ = std::fs::remove_file(self.dir.join("yt-dlp"));
+        Ok(())
     }
 
     fn update_ytdlp_folder(&self, asset: &str) -> anyhow::Result<()> {
@@ -334,4 +382,34 @@ fn unzip_one(zip: &Path, name: &str, dest: &Path) -> anyhow::Result<()> {
         std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755))?;
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// yt-dlp en dossier : installé, utilisé à la place de l'ancien fichier unique, pas retéléchargé s'il est à jour,
+    /// et une version précédente gardée (cargo test --lib ytdlp_en_dossier -- --ignored --nocapture).
+    #[test]
+    #[ignore]
+    fn ytdlp_en_dossier() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Tools::new(d.path().to_path_buf());
+        std::fs::write(d.path().join("yt-dlp"), b"ancien").unwrap();
+        assert_eq!(t.ytdlp(), d.path().join("yt-dlp"), "ancien fichier utilisable en attendant");
+        t.update_ytdlp_dated(platform().0).unwrap();
+        let first = t.ytdlp();
+        assert!(first.starts_with(t.ytdlp_root()) && !d.path().join("yt-dlp").exists());
+        let s = std::time::Instant::now();
+        assert!(t.version().starts_with("20"));
+        println!("lancement : {:?}", s.elapsed());
+        t.update_ytdlp_dated(platform().0).unwrap();
+        assert_eq!(t.ytdlp(), first, "déjà à jour");
+        for _ in 0..2 {
+            std::fs::write(t.ytdlp().with_file_name("SHA2-256SUMS"), b"vieux").unwrap();
+            t.update_ytdlp_dated(platform().0).unwrap();
+        }
+        assert_eq!(t.ytdlp_folders().len(), 2);
+        assert!(!first.exists() && t.version().starts_with("20"));
+    }
 }

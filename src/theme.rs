@@ -477,6 +477,13 @@ pub fn icon_button_rt(ui: &mut Ui, text: RichText, size: f32, color: Color32) ->
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Bulle d'aide, et le même nom pour VoiceOver ou Narrateur (une icône seule n'en a pas).
+pub fn named(r: egui::Response, label: &str) -> egui::Response {
+    let name = label.split("  (").next().unwrap_or(label);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    r.on_hover_text(label)
+}
+
 /// Trois points pleins « ••• » (menu d'un morceau, comme dans Musique).
 pub fn dots(ui: &Ui, center: egui::Pos2, color: Color32, r: f32) {
     for k in [-1.0, 0.0, 1.0] { ui.painter().circle_filled(center + egui::vec2(k * r * 3.2, 0.0), r, color); }

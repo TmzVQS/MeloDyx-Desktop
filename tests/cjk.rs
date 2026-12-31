@@ -11,5 +11,6 @@ fn ecritures() {
         ui.label("Ελληνικά · Русский · العربية · ไทย");
     });
     h.run_steps(3);
-    h.render().unwrap().save("/private/tmp/claude-501/s/010444537648/scratchpad/cjk.png").unwrap();
+    let out = std::env::var("MELO_APERCU").map(std::path::PathBuf::from).unwrap_or(std::env::temp_dir());
+    h.render().unwrap().save(out.join("cjk.png")).unwrap();
 }

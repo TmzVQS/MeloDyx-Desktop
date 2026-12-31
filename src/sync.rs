@@ -50,6 +50,11 @@ pub fn signature(key: &[u8], method: &str, path: &str, time: &str, body_sha: &st
 }
 
 /// AES-256-GCM : nonce (12) | données chiffrées | tag (16), comme `AES.GCM.SealedBox.combined` de CryptoKit.
+/// Comparaison en temps constant : la durée de la réponse n'apprend rien sur la bonne signature.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 pub fn seal(plain: &[u8], key: &[u8]) -> anyhow::Result<Vec<u8>> {
     use rand::RngExt;
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| anyhow::anyhow!("clé"))?;
@@ -238,41 +243,56 @@ fn handle(host: &dyn SyncHost, mut req: tiny_http::Request) {
     // Réglages de cet appareil pour l'appelant : lui envoyer mes morceaux ? recevoir les siens ?
     let (send_to, receive_from) = caller.as_ref().map(|p| (p.send, p.receive)).unwrap_or((true, true));
 
-    // Corps (gros fichiers dans un fichier temporaire)
-    let len = req.body_length().unwrap_or(0);
-    let mut body = Vec::new();
-    let mut tmp: Option<PathBuf> = None;
-    let mut hasher = Sha256::new();
-    if len > 8 << 20 {
-        let p = std::env::temp_dir().join(format!("melodyx-in-{}", new_id()));
-        let Ok(mut f) = std::fs::File::create(&p) else { return reply(req, 500, vec![], "text/plain") };
-        let mut buf = vec![0u8; 1 << 16];
-        let r = req.as_reader();
-        loop {
-            let Ok(n) = r.read(&mut buf) else { break };
-            if n == 0 { break }
-            hasher.update(&buf[..n]);
-            let _ = std::io::Write::write_all(&mut f, &buf[..n]);
-        }
-        tmp = Some(p);
-    } else {
-        let _ = req.as_reader().read_to_end(&mut body);
-        hasher.update(&body);
-    }
-    let actual = hex::encode(hasher.finalize());
-    let ok = (|| {
+    // Signature vérifiée avant de lire le corps : un inconnu sur le Wi-Fi ne peut ni remplir la mémoire ni le disque
+    let transfer = path.starts_with("/v1/morceaux/");
+    let sha = header(&req, "X-Body-SHA256").unwrap_or_default().to_lowercase();
+    let known = (|| {
         let key = key.as_ref()?;
         let time = header(&req, "X-Melo-Time")?;
         let sig = header(&req, "X-Melo-Sig")?;
-        let sha = header(&req, "X-Body-SHA256")?.to_lowercase();
         let ms: i64 = time.parse().ok()?;
         // Un morceau (GET/PUT /v1/morceaux/…) peut partir plus tard : transferts d'arrière-plan de l'iPhone
-        let max = if path.starts_with("/v1/morceaux/") { 24 * 3_600_000 } else { MAX_SKEW_MS };
-        if (now_ms() - ms).abs() > max || sha != actual { return None }
-        (signature(key, &method, &target, &time, &sha) == sig).then_some(())
+        let max = if transfer { 24 * 3_600_000 } else { MAX_SKEW_MS };
+        if (now_ms() - ms).abs() > max { return None }
+        same(&signature(key, &method, &target, &time, &sha), &sig).then_some(())
     })().is_some();
+    if !known { return reply(req, 401, b"Signature refusee".to_vec(), "text/plain") }
+
+    // Corps (gros morceaux dans un fichier temporaire ; les listes, elles, restent en mémoire quelle que soit leur taille)
+    let len = req.body_length().unwrap_or(0) as u64;
+    let limit: u64 = if transfer { 4 << 30 } else { 256 << 20 };
+    if len > limit { return reply(req, 413, vec![], "text/plain") }
+    let mut body = Vec::new();
+    let mut tmp: Option<PathBuf> = None;
+    let mut hasher = Sha256::new();
+    let mut whole = true;
+    if transfer && len > 8 << 20 {
+        let p = std::env::temp_dir().join(format!("melodyx-in-{}", new_id()));
+        let Ok(mut f) = std::fs::File::create(&p) else { return reply(req, 500, vec![], "text/plain") };
+        let mut buf = vec![0u8; 1 << 16];
+        let mut r = req.as_reader().take(limit);
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    hasher.update(&buf[..n]);
+                    // Disque plein : l'envoi est refusé, jamais un morceau tronqué
+                    if std::io::Write::write_all(&mut f, &buf[..n]).is_err() { whole = false; break }
+                }
+                Err(_) => { whole = false; break }
+            }
+        }
+        tmp = Some(p);
+    } else {
+        whole = req.as_reader().take(limit).read_to_end(&mut body).is_ok();
+        hasher.update(&body);
+    }
     let cleanup = |t: &Option<PathBuf>| { if let Some(p) = t { let _ = std::fs::remove_file(p); } };
-    if !ok {
+    if !whole {
+        cleanup(&tmp);
+        return reply(req, 500, vec![], "text/plain");
+    }
+    if sha != hex::encode(hasher.finalize()) {
         cleanup(&tmp);
         return reply(req, 401, b"Signature refusee".to_vec(), "text/plain");
     }
@@ -313,12 +333,13 @@ fn handle(host: &dyn SyncHost, mut req: tiny_http::Request) {
             reply(req, 200, sealed(&serde_json::to_vec(&list).unwrap()), "application/x-melodyx")
         }
         ("POST", "/v1/souhaits") => {
-            let Some(theirs) = open(&body, &key).ok().and_then(|d| serde_json::from_slice::<Vec<TrackInfo>>(&d).ok()) else { return reply(req, 400, vec![], "text/plain") };
+            let Some(theirs) = open(&body, &key).ok().and_then(|d| TrackInfo::list(&d)) else { return reply(req, 400, vec![], "text/plain") };
             let ids: Vec<String> = if receive_from { host.wanted(&theirs).into_iter().map(|t| t.id).collect() } else { Vec::new() };
             reply(req, 200, sealed(&serde_json::to_vec(&ids).unwrap()), "application/x-melodyx")
         }
         ("POST", "/v1/telecharger") => {
-            let Some(songs) = open(&body, &key).ok().and_then(|d| serde_json::from_slice::<Vec<Song>>(&d).ok()) else { return reply(req, 400, vec![], "text/plain") };
+            let Some(songs) = open(&body, &key).ok().and_then(|d| serde_json::from_slice::<Vec<serde_json::Value>>(&d).ok()) else { return reply(req, 400, vec![], "text/plain") };
+            let songs: Vec<Song> = songs.into_iter().filter_map(|s| serde_json::from_value(s).ok()).collect();
             let n = if send_to { songs.len() } else { 0 };
             if send_to { host.fetch_for_peer(songs) }
             reply(req, 200, sealed(&serde_json::to_vec(&serde_json::json!({"enFile": n})).unwrap()), "application/x-melodyx")
@@ -327,6 +348,7 @@ fn handle(host: &dyn SyncHost, mut req: tiny_http::Request) {
             reply(req, 200, sealed(&serde_json::to_vec(&host.alert()).unwrap()), "application/x-melodyx")
         }
         ("GET", p) if p.starts_with("/v1/morceaux/") => {
+            cleanup(&tmp);
             let id = &p["/v1/morceaux/".len()..];
             if !send_to { return reply(req, 403, b"Envoi coupe".to_vec(), "text/plain") }
             let accept: Vec<String> = q("formats").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect();
@@ -348,7 +370,7 @@ fn handle(host: &dyn SyncHost, mut req: tiny_http::Request) {
                 Some(p) => p.clone(),
                 None => {
                     let p = std::env::temp_dir().join(format!("melodyx-in-{}.{}", new_id(), safe_ext(&info.ext)));
-                    if std::fs::write(&p, &body).is_err() { return reply(req, 500, vec![], "text/plain") }
+                    if std::fs::write(&p, &body).is_err() { let _ = std::fs::remove_file(&p); return reply(req, 500, vec![], "text/plain") }
                     p
                 }
             };
@@ -384,6 +406,8 @@ fn request(peer: &Peer, me: &str, my_port: u16, key: &[u8], method: &str, target
     -> Result<(Vec<u8>, Option<String>), SyncError> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(timeout)))
+        // Appareil éteint ou endormi : pas la peine d'attendre tout le délai prévu pour un gros morceau
+        .timeout_connect(Some(std::time::Duration::from_secs(8)))
         .http_status_as_error(false).build().into();
     let mut last = SyncError::Unreachable;
     for base in peer.bases() {
@@ -398,12 +422,13 @@ fn request(peer: &Peer, me: &str, my_port: u16, key: &[u8], method: &str, target
         match agent.run(r) {
             Ok(mut resp) => {
                 let code = resp.status().as_u16();
-                if !(200..300).contains(&code) { return Err(SyncError::Refused(code)) }
+                // Une ancienne adresse peut appartenir à un autre appareil : la suivante est essayée
+                if !(200..300).contains(&code) { last = SyncError::Refused(code); continue }
                 let name = resp.headers().get("X-Melo-Name").and_then(|v| v.to_str().ok()).map(percent_decode);
                 let data = resp.body_mut().with_config().limit(4 << 30).read_to_vec().map_err(|e| SyncError::Bad(e.to_string()))?;
                 return Ok((data, name));
             }
-            Err(_) => last = SyncError::Unreachable,
+            Err(_) => if !matches!(last, SyncError::Refused(_)) { last = SyncError::Unreachable },
         }
     }
     Err(last)
@@ -446,10 +471,11 @@ pub fn sync(host: &dyn SyncHost, peer: &Peer, playable: &[&str], progress: &dyn 
     host.apply(merged);
 
     let (data, _) = request(peer, &me.id, host.port(), &key, "GET", "/v1/morceaux", &[], &[], 30)?;
-    let theirs: Vec<TrackInfo> = serde_json::from_slice(&open(&data, &key).map_err(bad)?).map_err(|e| SyncError::Bad(e.to_string()))?;
+    let theirs = TrackInfo::list(&open(&data, &key).map_err(bad)?).ok_or(SyncError::Bad("liste de morceaux illisible".into()))?;
     let wanted = if peer.receive { host.wanted(&theirs) } else { Vec::new() };
     // Interrupteurs relus à chaque morceau : les couper arrête aussi un échange déjà en cours
     let current = |f: fn(&Peer) -> bool| host.peers().iter().find(|x| x.id == peer.id).map(f).unwrap_or(false);
+    let mut lost = 0;
     for (i, t) in wanted.iter().enumerate() {
         if !current(|x| x.receive) { progress("Réception coupée".into()); break }
         progress(format!("Réception {}/{} : {}", i + 1, wanted.len(), t.title));
@@ -466,8 +492,14 @@ pub fn sync(host: &dyn SyncHost, peer: &Peer, playable: &[&str], progress: &dyn 
                 let ok = std::fs::write(&tmp, &file).is_ok() && host.receive(&info, &tmp);
                 let _ = std::fs::remove_file(&tmp);
                 if ok { report.received += 1 } else { report.failed += 1 }
+                lost = 0;
             }
-            Err(_) => report.failed += 1,
+            Err(e) => {
+                report.failed += 1;
+                // Parti (Wi-Fi coupé, veille) : le reste attendra la prochaine fois
+                lost = if matches!(e, SyncError::Unreachable) { lost + 1 } else { 0 };
+                if lost >= 3 { return Err(SyncError::Unreachable) }
+            }
         }
     }
 
@@ -475,7 +507,9 @@ pub fn sync(host: &dyn SyncHost, peer: &Peer, playable: &[&str], progress: &dyn 
     let body = seal(&serde_json::to_vec(&manifest).unwrap(), &key).map_err(bad)?;
     let (data, _) = request(peer, &me.id, host.port(), &key, "POST", "/v1/souhaits", &body, &[], 60)?;
     let want: Vec<String> = serde_json::from_slice(&open(&data, &key).map_err(bad)?).unwrap_or_default();
+    let want: std::collections::HashSet<String> = want.into_iter().collect();
     let to_send: Vec<&TrackInfo> = manifest.iter().filter(|t| want.contains(&t.id)).collect();
+    lost = 0;
     for (i, t) in to_send.iter().enumerate() {
         if !current(|x| x.send) { progress("Envoi coupé".into()); break }
         progress(format!("Envoi {}/{} : {}", i + 1, to_send.len(), t.title));
@@ -484,8 +518,12 @@ pub fn sync(host: &dyn SyncHost, peer: &Peer, playable: &[&str], progress: &dyn 
         let info = b64url(&serde_json::to_vec(t).unwrap());
         match request(peer, &me.id, host.port(), &key, "PUT", &format!("/v1/morceaux/{}", url_path(&t.id)), &bytes,
                       &[("X-Melo-Info", info), ("Content-Type", "application/octet-stream".into())], 600) {
-            Ok(_) => report.sent += 1,
-            Err(_) => report.failed += 1,
+            Ok(_) => { report.sent += 1; lost = 0 }
+            Err(e) => {
+                report.failed += 1;
+                lost = if matches!(e, SyncError::Unreachable) { lost + 1 } else { 0 };
+                if lost >= 3 { return Err(SyncError::Unreachable) }
+            }
         }
     }
     host.log(format!("Synchronisé avec {} : {} reçu(s), {} envoyé(s){}", peer.name, report.received, report.sent,
@@ -497,56 +535,69 @@ fn url_path(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~:".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-/// Ce qu'un appareil veut recevoir parmi les morceaux d'un autre.
-/// Les morceaux d'un appareil reconnus par leur contenu (titre, artiste, durée à 3 s près) : un même son
-/// n'a pas toujours le même identifiant d'un appareil à l'autre (fichiers importés, autre vidéo YouTube).
-#[derive(Default)]
-pub struct SongIndex(std::collections::HashMap<String, Vec<i64>>);
+pub use crate::model::norm;
 
-pub fn norm(s: &str) -> String {
-    let mut out = String::new();
-    let mut depth = 0;
-    for c in s.to_lowercase().chars() {
-        match c {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth = (depth - 1).max(0),
-            _ if depth > 0 => {}
-            c if c.is_alphanumeric() => out.push(fold(c)),
-            _ => if !out.ends_with(' ') { out.push(' ') },
-        }
-    }
-    out.trim().to_string()
+/// Les morceaux d'un appareil reconnus par leur contenu (titre, version, artiste, durée à 3 s près) ou par leur fichier
+/// (même taille à l'octet près, même durée) : un même son n'a pas toujours le même identifiant ni les mêmes infos d'un
+/// appareil à l'autre (fichiers importés, autre vidéo YouTube, « A » et « A, B »).
+#[derive(Default)]
+pub struct SongIndex {
+    songs: std::collections::HashMap<String, Vec<(String, i64)>>,
+    files: std::collections::HashMap<(i64, String), Vec<i64>>,
 }
 
-fn fold(c: char) -> char {
-    match c {
-        'à' | 'â' | 'ä' | 'á' | 'ã' | 'å' => 'a', 'é' | 'è' | 'ê' | 'ë' => 'e', 'î' | 'ï' | 'í' | 'ì' => 'i',
-        'ô' | 'ö' | 'ó' | 'ò' | 'õ' => 'o', 'ù' | 'û' | 'ü' | 'ú' => 'u', 'ç' => 'c', 'ñ' => 'n', 'ÿ' => 'y', c => c,
-    }
+/// Taille et format, pour reconnaître le même fichier. Pas le MP3 ni le WAV : à débit constant, deux morceaux différents
+/// de même durée peuvent avoir exactement la même taille.
+pub fn file_key(size: i64, ext: &str) -> Option<(i64, String)> {
+    let ext = ext.to_lowercase();
+    (size > 100_000 && ["m4a", "mp4", "opus", "ogg", "webm", "flac"].contains(&ext.as_str())).then_some((size, ext))
 }
 
 impl SongIndex {
     pub fn new<'a>(items: impl IntoIterator<Item = (&'a str, &'a str, i64)>) -> Self {
-        let mut m: std::collections::HashMap<String, Vec<i64>> = Default::default();
-        for (t, a, d) in items { m.entry(format!("{}|{}", norm(t), norm(a))).or_default().push(d) }
-        SongIndex(m)
+        let mut x = SongIndex::default();
+        for (t, a, d) in items { x.add(t, a, d, 0, "") }
+        x
     }
+    pub fn add(&mut self, title: &str, artist: &str, dur: i64, size: i64, ext: &str) {
+        self.songs.entry(title_key(title)).or_default().push((norm(artist), dur));
+        if let Some(k) = file_key(size, ext) { self.files.entry(k).or_default().push(dur) }
+    }
+    pub fn add_track(&mut self, t: &LocalTrack) { self.add(&t.title, &t.artist, t.duration_sec, t.size_bytes, &t.ext()) }
     pub fn has(&self, title: &str, artist: &str, dur: i64) -> bool {
         if title.trim().is_empty() { return false }
-        self.0.get(&format!("{}|{}", norm(title), norm(artist))).is_some_and(|v| v.iter().any(|d| (d - dur).abs() <= 3 || *d == 0 || dur == 0))
+        let Some(same) = self.songs.get(&title_key(title)) else { return false };
+        let a = norm(artist);
+        same.iter().any(|(x, d)| ((d - dur).abs() <= 3 || *d == 0 || dur == 0) && related_artists(x, &a))
     }
+    pub fn has_file(&self, title: &str, artist: &str, dur: i64, size: i64, ext: &str) -> bool {
+        file_key(size, ext).and_then(|k| self.files.get(&k)).is_some_and(|v| v.iter().any(|d| (d - dur).abs() <= 1)) || self.has(title, artist, dur)
+    }
+    pub fn has_track(&self, t: &LocalTrack) -> bool { self.has_file(&t.title, &t.artist, t.duration_sec, t.size_bytes, &t.ext()) }
+    pub fn has_info(&self, t: &TrackInfo) -> bool { self.has_file(&t.title, &t.artist, t.dur, t.size, &t.ext) }
 }
 
+/// Ce qu'un appareil veut recevoir parmi les morceaux d'un autre.
 pub fn wanted(scope: &str, mine: &std::collections::HashSet<String>, songs: &SongIndex, theirs: &[TrackInfo], playlists: &[Playlist], can_play: impl Fn(&str) -> bool) -> Vec<TrackInfo> {
-    let missing = theirs.iter().filter(|t| !mine.contains(&t.id) && !songs.has(&t.title, &t.artist, t.dur) && can_play(&t.ext));
-    match scope {
-        "none" => vec![],
-        "all" => missing.cloned().collect(),
-        _ => {
-            let w: std::collections::HashSet<&str> = playlists.iter().filter(|p| p.deleted_at == 0 && !p.is_smart()).flat_map(|p| p.entries.iter().map(|e| e.id.as_str())).collect();
-            missing.filter(|t| w.contains(t.id.as_str())).cloned().collect()
-        }
+    if scope == "none" { return vec![] }
+    let listed: std::collections::HashSet<&str> = playlists.iter().filter(|p| p.deleted_at == 0 && !p.is_smart()).flat_map(|p| p.entries.iter().map(|e| e.id.as_str())).collect();
+    let missing: Vec<&TrackInfo> = theirs.iter().filter(|t| !mine.contains(&t.id) && can_play(&t.ext)
+        && (scope == "all" || listed.contains(t.id.as_str())) && !songs.has_info(t)).collect();
+    // Deux copies du même son chez l'autre : une seule est prise (celle des playlists d'abord, puis celle qui a son lien
+    // YouTube). Avant, les deux arrivaient.
+    let rank = |t: &TrackInfo| if listed.contains(t.id.as_str()) { 0 } else if t.id.starts_with(LOCAL_PREFIX) { 2 } else { 1 };
+    let mut order: Vec<usize> = (0..missing.len()).collect();
+    order.sort_by_key(|&i| (rank(missing[i]), i));
+    let (mut taken, mut ids, mut keep) = (SongIndex::default(), std::collections::HashSet::new(), vec![]);
+    for i in order {
+        let t = missing[i];
+        // Dans des playlists sous les deux identifiants : les deux restent
+        if !ids.insert(t.id.as_str()) || (rank(t) > 0 && taken.has_info(t)) { continue }
+        taken.add(&t.title, &t.artist, t.dur, t.size, &t.ext);
+        keep.push(i);
     }
+    keep.sort();
+    keep.into_iter().map(|i| missing[i].clone()).collect()
 }
 
 #[cfg(test)]

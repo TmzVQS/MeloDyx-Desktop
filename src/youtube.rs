@@ -48,6 +48,12 @@ pub struct Page {
 const WEB_REMIX_VERSION: &str = "1.20251201.01.00";
 const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
 
+/// Un seul client : la connexion à YouTube reste ouverte d'une requête à l'autre (`ureq::post` en rouvre une à chaque fois).
+/// Délais fixés : sans eux, une connexion coupée (réveil du Mac, Wi-Fi perdu) laissait la page tourner sans fin.
+pub static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+    let s = std::time::Duration::from_secs;
+    ureq::Agent::config_builder().timeout_connect(Some(s(10))).timeout_global(Some(s(30))).build().into()
+});
 static VISITOR: Mutex<Option<String>> = Mutex::new(None);
 
 fn lang() -> (String, String) {
@@ -67,7 +73,7 @@ pub fn call(endpoint: &str, mut body: Value) -> anyhow::Result<Value> {
     // YouTube répond parfois 5xx/429 ou coupe la connexion un instant : deux nouvelles tentatives
     let mut attempt = 0;
     let mut resp = loop {
-        let mut req = ureq::post(format!("https://music.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false"))
+        let mut req = AGENT.post(format!("https://music.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false"))
             .header("Content-Type", "application/json").header("User-Agent", UA)
             .header("Origin", "https://music.youtube.com").header("Referer", "https://music.youtube.com/")
             .header("X-Youtube-Client-Name", "67").header("X-Youtube-Client-Version", WEB_REMIX_VERSION);

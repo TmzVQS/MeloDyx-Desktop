@@ -161,9 +161,14 @@ impl Core {
         let data_dir = dirs.as_ref().map(|d| d.data_dir().to_path_buf()).unwrap_or_else(|| PathBuf::from(".melodyx"));
         let _ = std::fs::create_dir_all(&data_dir);
         let settings_path = data_dir.join("reglages.json");
-        let mut settings: Settings = std::fs::read(&settings_path).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
+        let saved = std::fs::read(&settings_path).ok();
+        let read: Option<Settings> = saved.as_ref().and_then(|d| serde_json::from_slice(d).ok());
+        // Réglages illisibles : gardés à côté, ils contiennent les jumelages
+        if saved.is_some() && read.is_none() { let _ = std::fs::copy(&settings_path, settings_path.with_extension("json.abime")); }
+        let mut settings = read.unwrap_or_default();
         let music = settings.music_dir.clone().unwrap_or_else(default_music_dir);
         settings.music_dir = Some(music.clone());
+        crate::library::clean_hidden(&music);
         let lib = Library::open(data_dir.join("donnees"), music);
         let core = Arc::new(Core {
             tools: Tools::new(data_dir.join("outils")), lib: Mutex::new(lib), settings: Mutex::new(settings), downloads: Downloads::new(),
@@ -180,7 +185,11 @@ impl Core {
 
     pub fn save_settings(&self) {
         let s = self.settings.lock().unwrap().clone();
-        if let Ok(d) = serde_json::to_vec_pretty(&s) { let _ = std::fs::write(&self.settings_path, d); }
+        if let Ok(d) = serde_json::to_vec_pretty(&s) { // Un seul enregistrement à la fois (la synchronisation enregistre aussi), et d'un coup : ce fichier contient les jumelages
+            static ONE: Mutex<()> = Mutex::new(());
+            let _one = ONE.lock().unwrap();
+            write_file(&self.settings_path, &d);
+        }
     }
 
     /// Version de yt-dlp pour l'affichage, sans jamais bloquer la fenêtre : lancer yt-dlp prend une demi-seconde,
@@ -277,10 +286,19 @@ impl Core {
                 std::thread::spawn(move || {
                     let (format, music) = { let s = c2.settings.lock().unwrap(); (s.format, s.music_dir.clone().unwrap_or_else(default_music_dir)) };
                     let work = c2.data_dir.join("telechargements");
-                    let r = c2.downloads.run(&c2.tools, &song, format, &music, &work);
+                    // Un plantage ne doit pas laisser la file bloquée pour toujours
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c2.downloads.fetch(&c2.tools, &song, format, &music, &work)))
+                        .unwrap_or_else(|_| Err("erreur interne".into()));
+                    let r = r.and_then(|(t, tmp)| {
+                        // Un seul morceau rangé à la fois, avec ceux que les téléphones envoient
+                        let _one = c2.receiving.lock().unwrap();
+                        let mut lib = c2.lib.lock().unwrap();
+                        let new = lib.store(t, &tmp).map_err(|e| format!("Fichier non enregistré : {e}"))?;
+                        if new { lib.relink_local_copies(&song.id) }
+                        Ok(())
+                    });
                     match r {
-                        Ok(t) => {
-                            c2.lib.lock().unwrap().add_track(t);
+                        Ok(()) => {
                             c2.downloads.finished(&song.id, Ok(()));
                             // Demandé par un téléphone : il l'aura tout de suite, sans attendre la synchro des 5 minutes
                             if demandes().lock().unwrap().remove(&song.id) { c2.sync_soon() }
@@ -328,6 +346,7 @@ impl Core {
             std::thread::sleep(Duration::from_secs(20));
             c.sync_all();
             c.auto_backup_if_due();
+            c.refresh_sources();
             std::thread::sleep(Duration::from_secs(280));
         });
     }
@@ -407,7 +426,8 @@ impl Core {
     fn empreinte(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        serde_json::to_string(&self.export().to_json()).unwrap_or_default().hash(&mut h);
+        // Sans l'heure de l'export : elle changeait à chaque fois, et tout était échangé toutes les 5 minutes pour rien
+        serde_json::to_string(&Backup { created: 0, ..self.export() }.to_json()).unwrap_or_default().hash(&mut h);
         for t in &self.lib.lock().unwrap().tracks { t.file_name.hash(&mut h) }
         h.finish()
     }
@@ -438,6 +458,10 @@ impl Core {
             if *s { return }
             *s = true;
         }
+        // Remis à la fin quoi qu'il arrive : une erreur au milieu arrêtait la synchronisation jusqu'au redémarrage
+        struct Fin<'a>(&'a Core);
+        impl Drop for Fin<'_> { fn drop(&mut self) { *self.0.syncing.lock().unwrap() = false } }
+        let _fin = Fin(self);
         let e = self.empreinte();
         let peers = self.settings.lock().unwrap().peers.clone();
         for p in peers {
@@ -445,7 +469,6 @@ impl Core {
                 && now_ms() - p.last_sync.unwrap_or(0) < 60 * 60_000;
             if !inchange { self.sync_with(&p) }
         }
-        *self.syncing.lock().unwrap() = false;
     }
 
     pub fn sync_with(self: &Arc<Core>, p: &Peer) {
@@ -502,11 +525,41 @@ impl Core {
         self.downloads.enqueue(songs, None, &have)
     }
 
-    pub fn enqueue(&self, songs: Vec<Song>) -> usize {
-        let have = self.lib.lock().unwrap().ids();
-        let n = self.downloads.enqueue(songs, None, &have);
+    pub fn enqueue(&self, songs: Vec<Song>) -> usize { self.enqueue_for(songs, None) }
+
+    /// Titres à télécharger (pour cette playlist) ; ceux déjà là, même sous un autre identifiant, sont laissés de côté.
+    pub fn enqueue_for(&self, songs: Vec<Song>, playlist: Option<String>) -> usize {
+        let (songs, have) = { let lib = self.lib.lock().unwrap(); (lib.missing_any(&songs), lib.ids()) };
+        let n = self.downloads.enqueue(songs, playlist, &have);
         self.repaint();
         n
+    }
+
+    /// Playlists « Synchronisée avec la source » : les nouveaux titres arrivent (toutes les 12 h).
+    pub fn refresh_sources(&self) {
+        use crate::services;
+        let due: Vec<Playlist> = self.lib.lock().unwrap().playlists.iter()
+            .filter(|p| p.auto_sync && p.can_sync() && !p.is_smart() && now_ms() - p.last_sync > 12 * 3_600_000).cloned().collect();
+        for p in due {
+            let songs: Vec<Song> = if let Some(id) = p.source.strip_prefix("yt:") {
+                crate::youtube::playlist(id).map(|x| x.songs).unwrap_or_default()
+            } else if services::source_of(&p.source).is_some() && let Ok(i) = services::from_link(&p.source) {
+                // Ni ceux déjà là, ni ceux retirés à la main (ils reviendraient sous une autre vidéo)
+                let known: HashSet<String> = p.entries.iter().chain(&p.removed_entries).map(|e| title_key(&e.title)).collect();
+                i.songs.iter().filter(|s| !known.contains(&title_key(&s.title))).filter_map(|s| services::best_match(s).ok().flatten()).collect()
+            } else { continue };
+            if songs.is_empty() { continue }
+            let fresh = {
+                let mut lib = self.lib.lock().unwrap();
+                // Supprimée ou désynchronisée pendant la lecture de la source : elle serait recréée
+                if !lib.playlists.iter().any(|x| x.id == p.id && x.source == p.source && x.auto_sync) { continue }
+                let (_, n) = lib.save_imported(&p.name, &p.source, &songs, None);
+                let Some(q) = lib.playlist(&p.id) else { continue };
+                if n == 0 || !q.auto_download { continue }
+                q.entries[q.entries.len() - n..].iter().map(|e| e.song()).collect::<Vec<_>>()
+            };
+            self.enqueue_for(fresh, Some(p.id.clone()));
+        }
     }
 
     // ───────────── Sauvegardes ─────────────
@@ -519,7 +572,8 @@ impl Core {
 
     pub fn export(&self) -> Backup {
         let me = self.me();
-        self.lib.lock().unwrap().export(Some(me), serde_json::json!({"format": format!("{:?}", self.settings.lock().unwrap().format)}))
+        let format = format!("{:?}", self.settings.lock().unwrap().format);
+        self.lib.lock().unwrap().export(Some(me), serde_json::json!({ "format": format }))
     }
 
     /// Sauvegarde du jour (les 7 dernières gardées), et copie pour DomoTech sur ce même ordinateur.
@@ -586,7 +640,17 @@ impl SyncHost for HostRef {
         self.0.say(format!("Jumelé avec {}", peer.name));
     }
     fn export(&self) -> Backup { self.0.export() }
-    fn apply(&self, merged: Backup) { self.0.lib.lock().unwrap().apply(&merged); self.0.repaint() }
+    fn apply(&self, merged: Backup) {
+        // Réuni avec l'état du moment (il a pu changer pendant l'échange), sans tenir la bibliothèque pendant le calcul
+        for _ in 0..3 {
+            let (v, mine) = { let l = self.0.lib.lock().unwrap(); (l.version, l.export(None, serde_json::Value::Null)) };
+            let m = Backup::merged(&mine, &merged);
+            let mut l = self.0.lib.lock().unwrap();
+            if l.version == v { l.commit(&m); drop(l); self.0.repaint(); return }
+        }
+        self.0.lib.lock().unwrap().apply(&merged);
+        self.0.repaint()
+    }
     fn manifest(&self) -> Vec<TrackInfo> { self.0.lib.lock().unwrap().tracks.iter().map(TrackInfo::of).collect() }
     fn file(&self, id: &str, accept: &[String]) -> Option<PathBuf> {
         let (path, ext) = {
@@ -601,7 +665,10 @@ impl SyncHost for HostRef {
             let _ = std::fs::remove_dir_all(self.0.data_dir.join("conversions"));
             let cache = self.0.data_dir.join("conversions-v2");
             let _ = std::fs::create_dir_all(&cache);
-            let out = cache.join(format!("{}.m4a", path.file_stem()?.to_string_lossy()));
+            // Taille du fichier dans le nom : un morceau remplacé ne ressort pas l'ancienne copie
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let stem: String = path.file_stem()?.to_string_lossy().chars().take(50).collect();
+            let out = cache.join(format!("{stem} {size}.m4a"));
             if out.exists() { return Some(out) }
             if self.0.tools.convert_to_m4a(&path, &out) {
                 // Copies gardées le temps d'être envoyées (un iPhone peut les reprendre plus tard) : les 60 plus récentes
@@ -618,40 +685,37 @@ impl SyncHost for HostRef {
     fn wanted(&self, theirs: &[TrackInfo]) -> Vec<TrackInfo> {
         let (scope, source) = { let s = self.0.settings.lock().unwrap(); (s.scope.clone(), s.source.clone()) };
         if source == "internet" { return vec![] }
-        let lib = self.0.lib.lock().unwrap();
-        let songs = sync::SongIndex::new(lib.tracks.iter().map(|t| (t.title.as_str(), t.artist.as_str(), t.duration_sec)));
+        let mut lib = self.0.lib.lock().unwrap();
+        // Mes fichiers sans lien YouTube que l'autre connaît : reliés, pas reçus une seconde fois
+        lib.adopt(theirs);
+        let songs = lib.song_index(&HashSet::new());
         // Pas ce qu'on a supprimé (ici ou ailleurs) depuis que l'autre appareil l'a
         let dead = lib.deleted_index();
-        let theirs: Vec<TrackInfo> = theirs.iter().filter(|t| !dead.covers(&t.id, &t.title, &t.artist, t.dur, t.added)).cloned().collect();
+        let theirs: Vec<TrackInfo> = theirs.iter().filter(|t| !dead.covers(&t.id, &t.title, &t.artist, t.dur, t.added)
+            // Retiré comme doublon, mais l'autre copie n'est plus là non plus : on le reprend
+            || (dead.only_as_copy(&t.id, &t.title, &t.artist, t.dur, t.added) && !songs.has_info(t))).cloned().collect();
         sync::wanted(&scope, &lib.ids(), &songs, &theirs, &lib.playlists, |_| true)
     }
     fn receive(&self, info: &TrackInfo, file: &std::path::Path) -> bool {
         // Un seul morceau reçu à la fois : pas deux copies du même son, ni deux fichiers au même nom
         let _one = self.0.receiving.lock().unwrap();
-        let (music_dir, name) = {
+        let music_dir = {
             let lib = self.0.lib.lock().unwrap();
-            if lib.has(&info.id) { return true }
-            // Déjà là sous un autre identifiant (même titre, artiste et durée) : pas de copie
-            if sync::SongIndex::new(lib.tracks.iter().map(|t| (t.title.as_str(), t.artist.as_str(), t.duration_sec))).has(&info.title, &info.artist, info.dur) { return true }
-            // Le nom vient de l'autre appareil : jamais de dossier ni de caractère interdit
-            let mut name = safe_file_name(&info.name, &info.id, &info.ext);
-            if lib.music_dir.join(&name).exists() {
-                let p = std::path::Path::new(&name);
-                let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                let ext = p.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                let tag: String = info.id.chars().filter(|c| c.is_ascii_alphanumeric()).take(6).collect();
-                name = (1..).map(|k| if k == 1 { format!("{stem} ({tag}).{ext}") } else { format!("{stem} ({tag}-{k}).{ext}") })
-                    .find(|n| !lib.music_dir.join(n).exists()).unwrap();
-            }
-            (lib.music_dir.clone(), name)
+            // Déjà là, aussi sous un autre identifiant (même fichier, ou même titre, artiste et durée) : pas de copie
+            if lib.has(&info.id) || lib.song_index(&HashSet::new()).has_info(info) { return true }
+            lib.music_dir.clone()
         };
-        // Copie et mesure du volume sans bloquer la bibliothèque (l'interface la lit à chaque image)
-        let dest = music_dir.join(&name);
-        if std::fs::copy(file, &dest).is_err() { let _ = std::fs::remove_file(&dest); return false }
-        let size = std::fs::metadata(&dest).map(|m| m.len() as i64).unwrap_or(info.size);
-        let mut t = info.local_track(&name, size);
-        if let Some(l) = self.0.tools.loudness(&dest) { t.gain_db = Some((-14.0 - l).clamp(-12.0, 9.0)) }
-        self.0.lib.lock().unwrap().add_track(t);
+        // Copie et mesure du volume sans bloquer la bibliothèque (l'interface la lit à chaque image), sous un nom caché : la
+        // vérification du dossier l'ajouterait sinon comme un nouveau morceau
+        let ext = if info.ext.is_empty() { "m4a".to_string() } else { safe_ext(&info.ext) };
+        let tmp = crate::library::hidden_name(&music_dir, &ext);
+        let size = std::fs::copy(file, &tmp).ok().map(|n| n as i64);
+        let Some(size) = size.filter(|n| *n > 0) else { let _ = std::fs::remove_file(&tmp); return false };
+        // Le nom vient de l'autre appareil : jamais de dossier ni de caractère interdit
+        let mut t = info.local_track(&safe_file_name(&info.name, &info.id, &info.ext), size);
+        if t.duration_sec == 0 { t.duration_sec = crate::library::read_tags(&tmp).duration_sec }
+        if let Some(l) = self.0.tools.loudness(&tmp) { t.gain_db = Some((-14.0 - l).clamp(-12.0, 9.0)) }
+        if self.0.lib.lock().unwrap().store(t, &tmp).is_err() { return false }
         self.0.downloads.cancel(&info.id);
         self.0.repaint();
         true

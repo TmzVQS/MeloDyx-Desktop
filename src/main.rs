@@ -14,5 +14,9 @@ fn main() -> eframe::Result {
     if melodyx::theme::mac_chrome() {
         options.viewport = options.viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
     }
-    eframe::run_native("MéloDyx", options, Box::new(move |cc| Ok(Box::new(melodyx::ui::App::new(cc, core)))))
+    eframe::run_native("MéloDyx", options, Box::new(move |cc| {
+        let mut app = melodyx::ui::App::new(cc, core);
+        app.warm_up();
+        Ok(Box::new(app))
+    }))
 }

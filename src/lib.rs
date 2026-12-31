@@ -9,6 +9,7 @@ pub mod downloads;
 pub mod player;
 pub mod core;
 pub mod services;
+pub mod covers;
 pub mod ui;
 pub mod theme;
 pub mod media;

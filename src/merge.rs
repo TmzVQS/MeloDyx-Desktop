@@ -95,14 +95,97 @@ fn richer(a: &Entry, b: &Entry) -> Entry {
     x
 }
 
+/// Retire ce qui a été effacé de l'historique, et corrige les totaux.
+fn apply_cleared(cleared: &[Cleared], stats: Vec<PlayStat>, listens: Vec<Listen>) -> (Vec<PlayStat>, Vec<Listen>) {
+    if !cleared.iter().any(|c| !c.undone) { return (stats, listens) }
+    let gone = |at: Millis| cleared.iter().any(|c| c.has(at));
+    let mut removed: HashMap<String, i64> = HashMap::new();
+    let mut last: HashMap<String, Millis> = HashMap::new();
+    let mut kept = Vec::with_capacity(listens.len());
+    for l in listens {
+        if gone(l.at) { *removed.entry(l.id).or_default() += 1 } else {
+            let e = last.entry(l.id.clone()).or_insert(0);
+            *e = (*e).max(l.at);
+            kept.push(l);
+        }
+    }
+    let out = stats.into_iter().filter_map(|mut s| {
+        // Tout l'historique effacé après sa dernière écoute : plus rien, même les écoutes sans date
+        if cleared.iter().any(|c| !c.undone && c.from <= 0 && c.to >= s.last) { return None }
+        let Some(n) = removed.get(&s.id) else { return Some(s) };
+        s.n -= n;
+        if s.n <= 0 { return None }
+        if gone(s.last) { s.last = last.get(&s.id).copied().unwrap_or(s.first) }
+        Some(s)
+    }).collect();
+    (out, kept)
+}
+
+/// La même écoute (même instant, même titre) sous deux identifiants, parce qu'un appareil a relié le fichier à son morceau
+/// YouTube et pas l'autre : ancien identifiant → celui à garder (le même choix sur tous les appareils).
+fn aliases<'a>(listens: impl Iterator<Item = &'a Listen>, known: &HashSet<String>) -> HashMap<String, String> {
+    let mut first: HashMap<Millis, &Listen> = HashMap::new();
+    let mut out: HashMap<String, String> = HashMap::new();
+    fn last(out: &HashMap<String, String>, id: &str) -> String {
+        let mut i = id;
+        for _ in 0..20 { match out.get(i) { Some(x) => i = x, None => break } }
+        i.to_string()
+    }
+    let rank = |id: &str| (id.starts_with(LOCAL_PREFIX), !known.contains(id), id.to_string());
+    for l in listens {
+        let Some(f) = first.get(&l.at) else { first.insert(l.at, l); continue };
+        if f.id == l.id || norm(&f.title) != norm(&l.title) { continue }
+        let (x, y) = (last(&out, &f.id), last(&out, &l.id));
+        if x != y { if rank(&x) < rank(&y) { out.insert(y, x); } else { out.insert(x, y); } }
+    }
+    let keys: Vec<String> = out.keys().cloned().collect();
+    keys.into_iter().map(|k| { let v = last(&out, &k); (k, v) }).collect()
+}
+
+fn canonical(alias: &HashMap<String, String>, stats: &[PlayStat], listens: &[Listen]) -> (Vec<PlayStat>, Vec<Listen>) {
+    if alias.is_empty() { return (stats.to_vec(), listens.to_vec()) }
+    let mut seen = HashSet::new();
+    let mut twice: HashMap<String, i64> = HashMap::new();
+    let l: Vec<Listen> = listens.iter().filter_map(|l| {
+        let mut x = l.clone();
+        if let Some(n) = alias.get(&l.id) { x.id = n.clone() }
+        if seen.insert((x.at, x.id.clone())) { return Some(x) }
+        *twice.entry(x.id).or_default() += 1;
+        None
+    }).collect();
+    let mut by_id: BTreeMap<String, PlayStat> = BTreeMap::new();
+    // Les fiches déjà au bon identifiant d'abord : ce sont leurs infos qui restent
+    for s in stats.iter().filter(|s| !alias.contains_key(&s.id)).chain(stats.iter().filter(|s| alias.contains_key(&s.id))) {
+        let mut x = s.clone();
+        if let Some(n) = alias.get(&s.id) { x.id = n.clone() }
+        match by_id.get_mut(&x.id) {
+            Some(cur) => { cur.n += x.n; cur.first = first_of(cur.first, x.first); cur.last = cur.last.max(x.last) }
+            None => { by_id.insert(x.id.clone(), x); }
+        }
+    }
+    for (id, n) in twice { if let Some(s) = by_id.get_mut(&id) { s.n = (s.n - n).max(1) } }
+    (by_id.into_values().collect(), l)
+}
+
+/// La plus ancienne des deux dates connues (0 = inconnue).
+pub fn first_of(a: Millis, b: Millis) -> Millis { [a, b].into_iter().filter(|x| *x > 0).min().unwrap_or(0) }
+
 pub fn listens(a: &[Listen], b: &[Listen]) -> Vec<Listen> {
     let mut seen = HashSet::new();
     let mut out: Vec<Listen> = a.iter().chain(b).filter(|l| l.at > 0 && !l.id.is_empty() && seen.insert((l.at, l.id.clone()))).cloned().collect();
-    out.sort_by_key(|l| l.at);
+    out.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
     out
 }
 
-pub fn history(local: &[PlayStat], local_listens: &[Listen], remote: &[PlayStat], remote_listens: &[Listen]) -> (Vec<PlayStat>, Vec<Listen>) {
+/// `known` : identifiants des fichiers présents d'un côté ou de l'autre ; `cleared` : effacements de l'historique.
+pub fn history(local: &[PlayStat], local_listens: &[Listen], remote: &[PlayStat], remote_listens: &[Listen], known: &HashSet<String>, cleared: &[Cleared])
+    -> (Vec<PlayStat>, Vec<Listen>) {
+    let alias = aliases(local_listens.iter().chain(remote_listens), known);
+    let (s, l) = canonical(&alias, local, local_listens);
+    let (local, local_listens) = apply_cleared(cleared, s, l);
+    let (s, l) = canonical(&alias, remote, remote_listens);
+    let (remote, remote_listens) = apply_cleared(cleared, s, l);
+    let (local, local_listens, remote, remote_listens) = (&local[..], &local_listens[..], &remote[..], &remote_listens[..]);
     let all = listens(local_listens, remote_listens);
     let local_keys: HashSet<(Millis, &str)> = local_listens.iter().map(|l| (l.at, l.id.as_str())).collect();
     let mut remote_only: HashMap<&str, i64> = HashMap::new();
@@ -114,7 +197,7 @@ pub fn history(local: &[PlayStat], local_listens: &[Listen], remote: &[PlayStat]
         match by_id.get_mut(&s.id) {
             Some(cur) => {
                 cur.n = (cur.n + remote_only.get(s.id.as_str()).copied().unwrap_or(0)).max(s.n);
-                cur.first = [cur.first, s.first].into_iter().filter(|x| *x > 0).min().unwrap_or(0);
+                cur.first = first_of(cur.first, s.first);
                 cur.last = cur.last.max(s.last);
                 if cur.thumb.is_empty() { cur.thumb = s.thumb.clone() }
             }
@@ -142,7 +225,7 @@ pub fn history(local: &[PlayStat], local_listens: &[Listen], remote: &[PlayStat]
         }
     }
     let mut stats: Vec<PlayStat> = by_id.into_values().collect();
-    stats.sort_by_key(|s| -s.last);
+    stats.sort_by(|a, b| b.last.cmp(&a.last).then(a.id.cmp(&b.id)));
     (stats, all)
 }
 
@@ -171,6 +254,8 @@ pub struct Backup {
     pub track_covers: BTreeMap<String, String>,
     /// Morceaux supprimés (8 jours), pour les supprimer aussi sur les autres appareils.
     pub deleted_tracks: Vec<DeletedTrack>,
+    /// Effacements de l'historique, à refaire sur les autres appareils.
+    pub history_cleared: Vec<Cleared>,
 }
 
 impl Backup {
@@ -187,6 +272,7 @@ impl Backup {
         if let Some(d) = &self.device { o["device"] = json!(d) }
         if !self.tombstones.is_empty() { o["tombstones"] = json!(self.tombstones) }
         if !self.deleted_tracks.is_empty() { o["deletedTracks"] = json!(self.deleted_tracks) }
+        if !self.history_cleared.is_empty() { o["historyCleared"] = Cleared::encode(&self.history_cleared) }
         o
     }
 
@@ -194,26 +280,31 @@ impl Backup {
         let v: Value = serde_json::from_slice(text)?;
         anyhow::ensure!(v["format"].as_str() == Some("melodyx-backup"), "Ce fichier n'est pas une sauvegarde MeloDyx.");
         let list = |k: &str| v[k].as_array().cloned().unwrap_or_default();
+        let map = |k: &str| v[k].as_object().cloned().unwrap_or_default();
         Ok(Backup {
             created: v["created"].as_i64().unwrap_or(0),
             device: serde_json::from_value(v["device"].clone()).ok(),
             prefs: v["prefs"].clone(),
             playlists: list("playlists").into_iter().filter_map(|p| serde_json::from_value(p).ok()).collect(),
-            tombstones: serde_json::from_value(v["tombstones"].clone()).unwrap_or_default(),
+            tombstones: map("tombstones").into_iter().filter_map(|(k, t)| Some((k, t.as_i64()?))).collect(),
             stats: list("history").into_iter().filter_map(|p| serde_json::from_value::<PlayStat>(p).ok()).filter(|s| !s.id.is_empty()).collect(),
             listens: list("listens").iter().filter_map(Listen::from_json).collect(),
-            edits: serde_json::from_value(v["edits"].clone()).unwrap_or_default(),
+            // Une entrée illisible n'efface pas toutes les autres
+            edits: map("edits").into_iter().filter_map(|(k, e)| Some((k, serde_json::from_value(e).ok()?))).collect(),
             downloads: list("downloads").iter().filter_map(|d| Some((d["id"].as_str()?.to_string(), d["name"].as_str()?.to_string()))).filter(|d| !d.0.is_empty()).collect(),
             playlist_covers: serde_json::from_value(v["playlistCovers"].clone()).unwrap_or_default(),
             track_covers: serde_json::from_value(v["trackCovers"].clone()).unwrap_or_default(),
             deleted_tracks: list("deletedTracks").into_iter().filter_map(|d| serde_json::from_value(d).ok()).collect(),
+            history_cleared: Cleared::decode(&v["historyCleared"]),
         })
     }
 
     /// Deux sauvegardes réunies (iPhone + Android, ordinateur + téléphone…).
     pub fn merged(a: &Backup, b: &Backup) -> Backup {
         let (pl, tombs) = playlists(&a.playlists, &a.tombstones, &b.playlists, &b.tombstones);
-        let (stats, listens) = history(&a.stats, &a.listens, &b.stats, &b.listens);
+        let cleared = Cleared::merge(&a.history_cleared, &b.history_cleared);
+        let known = a.downloads.iter().chain(&b.downloads).map(|d| d.0.clone()).collect();
+        let (stats, listens) = history(&a.stats, &a.listens, &b.stats, &b.listens, &known, &cleared);
         let mut names: HashSet<String> = a.downloads.iter().map(|d| d.1.clone()).collect();
         let mut downloads = a.downloads.clone();
         downloads.extend(b.downloads.iter().filter(|d| names.insert(d.1.clone())).cloned());
@@ -224,7 +315,7 @@ impl Backup {
         Backup {
             created: a.created.max(b.created), device: a.device.clone(), prefs: a.prefs.clone(), playlists: pl, tombstones: tombs,
             stats, listens, edits: edits(&a.edits, &b.edits), downloads, playlist_covers: pc, track_covers: tc,
-            deleted_tracks: merge_deleted(&a.deleted_tracks, &b.deleted_tracks, now_ms()),
+            deleted_tracks: merge_deleted(&a.deleted_tracks, &b.deleted_tracks, now_ms()), history_cleared: cleared,
         }
     }
 }
@@ -298,7 +389,7 @@ mod tests {
     fn listens_counted_once() {
         let l = |at| Listen { at, id: "x".into(), title: "T".into(), artist: "A".into(), dur: 200 };
         let s = |n, last| PlayStat { id: "x".into(), n, first: 100, last, ..Default::default() };
-        let (stats, all) = history(&[s(2, 200)], &[l(100), l(200)], &[s(2, 300)], &[l(100), l(300)]);
+        let (stats, all) = history(&[s(2, 200)], &[l(100), l(200)], &[s(2, 300)], &[l(100), l(300)], &HashSet::new(), &[]);
         assert_eq!(all.len(), 3);
         assert_eq!(stats[0].n, 3);
     }
