@@ -398,6 +398,25 @@ impl Group<'_> {
         });
         out.unwrap()
     }
+    pub fn ui(&self) -> &Ui { self.ui }
+    /// Ligne avec une icône d'état : le texte passe à la ligne au lieu de glisser sous les boutons.
+    pub fn line(&mut self, icon: &str, tint: Color32, label: &str, help: &str, control: impl FnOnce(&mut Ui)) {
+        self.sep();
+        self.ui.allocate_ui_with_layout(egui::vec2(self.ui.available_width(), 46.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.set_min_height(46.0);
+            control(ui);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if !icon.is_empty() { ui.label(RichText::new(icon).size(20.0).color(tint)); }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add_space(if help.is_empty() { 14.0 } else { 6.0 });
+                    ui.add(egui::Label::new(RichText::new(label)).truncate());
+                    if !help.is_empty() { ui.add(egui::Label::new(RichText::new(help).size(11.0).color(weak(ui))).wrap()); }
+                    ui.add_space(6.0);
+                });
+            });
+        });
+    }
     /// Ligne avec interrupteur.
     pub fn toggle(&mut self, label: &str, help: &str, on: &mut bool) -> bool {
         self.row(label, help, |ui| toggle(ui, on).changed())

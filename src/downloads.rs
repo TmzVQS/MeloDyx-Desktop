@@ -102,6 +102,7 @@ impl Downloads {
     pub fn snapshot(&self) -> Vec<Job> { self.jobs.lock().unwrap().iter().cloned().collect() }
     pub fn cancel(&self, id: &str) { self.jobs.lock().unwrap().retain(|j| j.song.id != id || matches!(j.state, JobState::Running(_) | JobState::Finishing)) }
     pub fn retry_failed(&self) { for j in self.jobs.lock().unwrap().iter_mut() { if matches!(j.state, JobState::Failed(_)) { j.state = JobState::Waiting } } }
+    pub fn retry(&self, id: &str) { if let Some(j) = self.jobs.lock().unwrap().iter_mut().find(|j| j.song.id == id && matches!(j.state, JobState::Failed(_))) { j.state = JobState::Waiting } }
     /// Les cookies du navigateur ne sont plus utilisés (illisibles) ; le message reste affiché.
     pub fn drop_cookies(&self, err: String) {
         self.cookies_browser.lock().unwrap().clear();
@@ -148,6 +149,13 @@ impl Downloads {
     /// avait donné 40 copies de chaque morceau.
     pub fn runaway(file: &Path, id: &str, now: i64) -> bool {
         read_done(file).get(id).is_some_and(|v| v.iter().filter(|t| now - **t < DAY_MS).count() >= 2)
+    }
+
+    /// Titres arrêtés par ce coupe-circuit.
+    pub fn runaways(file: &Path, now: i64) -> Vec<String> {
+        let mut v: Vec<String> = read_done(file).into_iter().filter(|(_, v)| v.iter().filter(|t| now - **t < DAY_MS).count() >= 2).map(|(id, _)| id).collect();
+        v.sort();
+        v
     }
 
     /// Note un téléchargement réussi (gardé sur disque : relancer l'appli ne remet pas le compteur à zéro).

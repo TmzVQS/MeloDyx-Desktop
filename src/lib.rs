@@ -14,3 +14,4 @@ pub mod ui;
 pub mod theme;
 pub mod media;
 pub mod maj;
+pub mod sante;

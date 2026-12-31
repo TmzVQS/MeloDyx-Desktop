@@ -45,8 +45,30 @@ fn telechargement_reel() {
     println!("{:?} {:?}", t.elapsed(), l.tracks);
     assert_eq!(l.tracks.len(), 1);
     assert!(l.path_of(&l.tracks[0]).is_file() && l.tracks[0].duration_sec > 60);
-    assert_eq!((l.scan(), l.tracks.len(), std::fs::read_dir(&music).unwrap().count()), (0, 1, 1), "un seul fichier, pas de reste");
+    assert_eq!((l.scan(), l.tracks.len(), std::fs::read_dir(&music).unwrap().flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).count()), (0, 1, 1), "un seul fichier, pas de reste");
     let dur = l.tracks[0].duration_sec;
     drop(l);
     assert_eq!(core.enqueue(vec![s.clone(), Song { id: "autre".into(), dur, ..s }]), 0, "déjà là, aussi sous un autre lien");
+
+    // Page Santé : le fichier est coupé en deux, signalé, et une copie neuve prend sa place
+    let (path, fiche) = { let l = core.lib.lock().unwrap(); (l.path_of(&l.tracks[0]), l.tracks[0].clone()) };
+    let bon = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &bon[..bon.len() / 3]).unwrap();
+    core.check_files(false);
+    let vu = core.health.summary.lock().unwrap().damaged.clone();
+    println!("abîmé : {}", vu[0].1);
+    assert_eq!(core.repair(std::slice::from_ref(&fiche.id)), 1);
+    let t = std::time::Instant::now();
+    while core.downloads.is_queued(&fiche.id) && t.elapsed().as_secs() < 90 {
+        assert!(path.is_file(), "l'ancien reste jusqu'au bout");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    println!("réparé en {:?}, {:?}", t.elapsed(), core.downloads.failed());
+    core.check_files(true);
+    core.refresh_health();
+    assert!(core.health.summary.lock().unwrap().damaged.is_empty());
+    let l = core.lib.lock().unwrap();
+    assert_eq!((l.tracks.len(), &l.tracks[0].title, l.tracks[0].added_at), (1, &fiche.title, fiche.added_at));
+    assert!(std::fs::metadata(l.path_of(&l.tracks[0])).unwrap().len() as usize > bon.len() * 9 / 10);
+    assert_eq!(std::fs::read_dir(&music).unwrap().flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).count(), 1);
 }

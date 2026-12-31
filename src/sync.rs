@@ -163,6 +163,9 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// Ce que la synchronisation demande à l'appli.
+/// Un morceau échangé avec un appareil, ou refusé et pourquoi (journal de la page Santé).
+pub enum Moved<'a> { Received(&'a str), Sent(&'a str), NotReceived(&'a str, &'a str), NotSent(&'a str, &'a str) }
+
 pub trait SyncHost: Send + Sync + 'static {
     fn me(&self) -> DeviceInfo;
     fn peers(&self) -> Vec<Peer>;
@@ -186,7 +189,23 @@ pub trait SyncHost: Send + Sync + 'static {
     fn port(&self) -> u16 { 0 }
     /// Problème à signaler aux téléphones (ils le notifient) : {"code", "message", "depuis"}, ou {} si tout va bien.
     fn alert(&self) -> serde_json::Value { serde_json::json!({}) }
+    /// Un morceau est arrivé, parti, ou a été refusé.
+    fn moved(&self, _peer: &str, _m: Moved) {}
+    /// Ce que l'appareil a, et ce qu'il demande encore (None : inconnu, c'est lui qui a lancé l'échange).
+    fn compared(&self, _peer: &str, _theirs: &[TrackInfo], _wants: Option<&std::collections::HashSet<String>>, _at: i64) {}
 }
+
+/// Pourquoi un morceau n'est pas passé, en clair.
+fn reason(e: &SyncError, sending: bool) -> String {
+    match e {
+        SyncError::Unreachable => "connexion coupée en route".into(),
+        SyncError::Refused(403) => "l'autre appareil n'envoie pas ses morceaux à celui-ci".into(),
+        SyncError::Refused(404) if !sending => "l'autre appareil n'a plus ce fichier, ou ne peut pas le convertir".into(),
+        SyncError::Refused(409) => "l'autre appareil l'a refusé (réception coupée, fichier illisible pour lui ou supprimé là-bas)".into(),
+        e => e.to_string(),
+    }
+}
+const NOT_STORED: &str = "pas enregistré ici (réception coupée, disque débranché ou plein)";
 
 // ───────────────────────────── Serveur ─────────────────────────────
 
@@ -343,6 +362,7 @@ fn handle(host: &dyn SyncHost, mut req: tiny_http::Request) {
         }
         ("POST", "/v1/souhaits") => {
             let Some(theirs) = open(&body, &key).ok().and_then(|d| TrackInfo::list(&d)) else { return reply(req, 400, vec![], "text/plain") };
+            host.compared(&device, &theirs, None, now_ms());
             let ids: Vec<String> = if receive_from { host.wanted(&theirs).into_iter().map(|t| t.id).collect() } else { Vec::new() };
             reply(req, 200, sealed(&serde_json::to_vec(&ids).unwrap()), "application/x-melodyx")
         }
@@ -361,7 +381,10 @@ fn handle(host: &dyn SyncHost, mut req: tiny_http::Request) {
             let id = &p["/v1/morceaux/".len()..];
             if !send_to { return reply(req, 403, b"Envoi coupe".to_vec(), "text/plain") }
             let accept: Vec<String> = q("formats").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect();
-            let Some(file) = host.file(id, &accept) else { return reply(req, 404, b"Absent".to_vec(), "text/plain") };
+            let Some(file) = host.file(id, &accept) else {
+                host.moved(&device, Moved::NotSent(id, "fichier absent ici, ou pas convertible pour cet appareil"));
+                return reply(req, 404, b"Absent".to_vec(), "text/plain")
+            };
             let Ok(f) = std::fs::File::open(&file) else { return reply(req, 404, vec![], "text/plain") };
             let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let enc: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
@@ -370,7 +393,7 @@ fn handle(host: &dyn SyncHost, mut req: tiny_http::Request) {
                 tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/octet-stream"[..]).unwrap(),
                 tiny_http::Header::from_bytes(&b"X-Melo-Name"[..], enc.as_bytes()).unwrap(),
             ], f, size, None);
-            let _ = req.respond(resp);
+            if req.respond(resp).is_ok() { host.moved(&device, Moved::Sent(id)) }
         }
         ("PUT", p) if p.starts_with("/v1/morceaux/") => {
             let Some(info) = header(&req, "X-Melo-Info").and_then(|s| from_b64url(&s)).and_then(|d| serde_json::from_slice::<TrackInfo>(&d).ok())
@@ -385,6 +408,7 @@ fn handle(host: &dyn SyncHost, mut req: tiny_http::Request) {
             };
             let ok = receive_from && host.receive(&info, &file);
             let _ = std::fs::remove_file(&file);
+            host.moved(&device, if ok { Moved::Received(&info.title) } else { Moved::NotReceived(&info.title, NOT_STORED) });
             reply(req, if ok { 201 } else { 409 }, vec![], "text/plain")
         }
         _ => { cleanup(&tmp); reply(req, 404, vec![], "text/plain") }
@@ -500,11 +524,12 @@ pub fn sync(host: &dyn SyncHost, peer: &Peer, playable: &[&str], progress: &dyn 
                 let tmp = std::env::temp_dir().join(format!("melodyx-{}.{}", new_id(), safe_ext(&info.ext)));
                 let ok = std::fs::write(&tmp, &file).is_ok() && host.receive(&info, &tmp);
                 let _ = std::fs::remove_file(&tmp);
-                if ok { report.received += 1 } else { report.failed += 1 }
+                if ok { report.received += 1; host.moved(&peer.id, Moved::Received(&t.title)) } else { report.failed += 1; host.moved(&peer.id, Moved::NotReceived(&t.title, NOT_STORED)) }
                 lost = 0;
             }
             Err(e) => {
                 report.failed += 1;
+                host.moved(&peer.id, Moved::NotReceived(&t.title, &reason(&e, false)));
                 // Parti (Wi-Fi coupé, veille) : le reste attendra la prochaine fois
                 lost = if matches!(e, SyncError::Unreachable) { lost + 1 } else { 0 };
                 if lost >= 3 { return Err(SyncError::Unreachable) }
@@ -512,24 +537,29 @@ pub fn sync(host: &dyn SyncHost, peer: &Peer, playable: &[&str], progress: &dyn 
         }
     }
 
+    let at = now_ms();
     let manifest = if current(|x| x.send) { host.manifest() } else { Vec::new() };
     let body = seal(&serde_json::to_vec(&manifest).unwrap(), &key).map_err(bad)?;
     let (data, _) = request(peer, &me.id, host.port(), &key, "POST", "/v1/souhaits", &body, &[], 60)?;
     let want: Vec<String> = serde_json::from_slice(&open(&data, &key).map_err(bad)?).unwrap_or_default();
     let want: std::collections::HashSet<String> = want.into_iter().collect();
+    host.compared(&peer.id, &theirs, Some(&want), at);
     let to_send: Vec<&TrackInfo> = manifest.iter().filter(|t| want.contains(&t.id)).collect();
     lost = 0;
     for (i, t) in to_send.iter().enumerate() {
         if !current(|x| x.send) { progress("Envoi coupé".into()); break }
         progress(format!("Envoi {}/{} : {}", i + 1, to_send.len(), t.title));
-        let Some(path) = host.file(&t.id, &[]) else { continue };
-        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Some(bytes) = host.file(&t.id, &[]).and_then(|p| std::fs::read(p).ok()) else {
+            host.moved(&peer.id, Moved::NotSent(&t.id, "fichier illisible sur cet ordinateur"));
+            continue
+        };
         let info = b64url(&serde_json::to_vec(t).unwrap());
         match request(peer, &me.id, host.port(), &key, "PUT", &format!("/v1/morceaux/{}", url_path(&t.id)), &bytes,
                       &[("X-Melo-Info", info), ("Content-Type", "application/octet-stream".into())], 600) {
-            Ok(_) => { report.sent += 1; lost = 0 }
+            Ok(_) => { report.sent += 1; lost = 0; host.moved(&peer.id, Moved::Sent(&t.id)) }
             Err(e) => {
                 report.failed += 1;
+                host.moved(&peer.id, Moved::NotSent(&t.id, &reason(&e, true)));
                 lost = if matches!(e, SyncError::Unreachable) { lost + 1 } else { 0 };
                 if lost >= 3 { return Err(SyncError::Unreachable) }
             }

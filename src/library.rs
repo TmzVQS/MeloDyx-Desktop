@@ -29,6 +29,8 @@ pub struct Library {
     by_title: std::cell::RefCell<(u64, usize, HashMap<String, Vec<usize>>)>,
     /// Incrémenté à chaque modification (l'interface et la synchronisation s'en servent).
     pub version: u64,
+    /// Fiches retirées parce que leur fichier a disparu du dossier (reprises par la page Santé).
+    pub vanished: Vec<LocalTrack>,
 }
 
 fn write_json<T: Serialize>(path: &Path, v: &T) {
@@ -90,7 +92,7 @@ impl Library {
             listens: std::fs::read(data_dir.join("listens.tsv")).map(|t| parse_tsv(&String::from_utf8_lossy(&t))).unwrap_or_default(),
             edits: nfc_edits(read_json(&data_dir.join("track_edits.json")).unwrap_or_default()),
             deleted: merge_deleted(&read_json::<Vec<DeletedTrack>>(&data_dir.join("morceaux-supprimes.json")).unwrap_or_default(), &[], now_ms()),
-            data_dir, music_dir, version: 1,
+            data_dir, music_dir, version: 1, vanished: vec![],
         };
         lib.ensure_favorites();
         lib.drop_deleted_from_playlists();
@@ -238,6 +240,36 @@ impl Library {
         Ok(true)
     }
 
+    /// Remplace le fichier abîmé de [id] par une copie neuve ([tmp], sous un nom caché dans le dossier). La fiche garde son
+    /// titre, sa date et ses corrections ; l'ancien fichier ne part qu'une fois le nouveau en place.
+    pub fn replace_file(&mut self, id: &str, new: &LocalTrack, tmp: &Path) -> std::io::Result<()> {
+        let fail = |e| { let _ = std::fs::remove_file(tmp); Err(e) };
+        let Some(i) = self.tracks.iter().position(|t| t.id == id) else { return fail(std::io::ErrorKind::NotFound.into()) };
+        let old = self.tracks[i].file_name.clone();
+        let (stem, ext) = (Path::new(&old).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), new.ext());
+        let name = if ext == self.tracks[i].ext() { old.clone() } else { self.free_name(&format!("{stem}.{ext}")) };
+        if let Err(e) = std::fs::rename(tmp, self.music_dir.join(&name)) { return fail(e) }
+        if name != old {
+            // L'ancien résiste (fichier ouvert sous Windows) : on garde l'ancienne fiche, pas deux exemplaires
+            if let Err(e) = std::fs::remove_file(self.music_dir.join(&old)) && e.kind() != std::io::ErrorKind::NotFound {
+                let _ = std::fs::remove_file(self.music_dir.join(&name));
+                return Err(e)
+            }
+            if let Some(e) = self.edit_of(&old).filter(|e| !e.is_empty()).cloned() {
+                self.set_edit(&name, e);
+                self.set_edit(&old, TrackEdit::default());
+            }
+        }
+        let t = &mut self.tracks[i];
+        t.file_name = name;
+        t.size_bytes = new.size_bytes;
+        t.bitrate_kbps = new.bitrate_kbps;
+        if new.duration_sec > 0 { t.duration_sec = new.duration_sec }
+        if new.gain_db.is_some() { t.gain_db = new.gain_db }
+        self.save_tracks();
+        Ok(())
+    }
+
     /// Nom libre dans le dossier : « Titre.m4a », sinon « Titre (2).m4a »…
     fn free_name(&self, name: &str) -> String {
         let p = Path::new(name);
@@ -374,10 +406,12 @@ impl Library {
         if ours && !marked { let _ = std::fs::write(&mark, b"Dossier de musique de MeloDyx"); }
         let before = self.tracks.len() + added;
         let mut renamed = false;
+        let mut vanished = vec![];
         self.tracks.retain_mut(|t| match present.get(&nfc(&t.file_name)) {
             Some(name) => { if *name != t.file_name { t.file_name = name.clone(); renamed = true } true }
-            None => !ours,
+            None => { if ours { vanished.push(t.clone()) } !ours }
         });
+        self.vanished.extend(vanished);
         self.tracks.extend(fresh);
         let found = self.restore_ids();
         if added > 0 || renamed || found > 0 || before != self.tracks.len() { self.save_tracks() }

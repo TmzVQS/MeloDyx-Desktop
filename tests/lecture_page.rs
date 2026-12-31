@@ -78,7 +78,7 @@ fn page_en_lecture() {
     h.get_all_by(|n| n.label().is_some_and(|l| l.trim() == "Supprimer")).next().unwrap().click();
     etapes(&mut h, 6);
     assert_eq!(core.lib.lock().unwrap().tracks.len(), 2);
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "fichiers effacés");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).count(), 2, "fichiers effacés");
 }
 
 #[test]

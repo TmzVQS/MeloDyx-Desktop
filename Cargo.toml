@@ -1,6 +1,6 @@
 [package]
 name = "melodyx"
-version = "1.0.48"
+version = "1.1.0"
 edition = "2024"
 
 [dependencies]
@@ -13,6 +13,7 @@ eframe = { version = "0.38.0", default-features = false, features = ["clipboard"
 egui = { version = "0.38.0", features = ["monochrome_emoji_fonts"] }
 egui-phosphor = { version = "0.15", features = ["fill"] }
 egui_extras = { version = "0.38.0", features = ["image"] }
+fs4 = "1.1.1"
 gethostname = "1.1.0"
 hex = "0.4.3"
 hmac = "0.13.0"

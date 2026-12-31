@@ -12,6 +12,7 @@ MéloDyx pour **Mac, Windows et Linux** (Rust + egui), avec les mêmes fonctions
 | 🎨 **Apparence** | Clair, sombre ou automatique, 8 couleurs d'accent, 4 tailles de texte ; bibliothèque en tableau triable (titre, artiste, album, durée, écoutes), grilles d'albums et d'artistes. |
 | 🔍 **Recherche et téléchargement** | YouTube Music via yt-dlp, en M4A, Opus ou MP3, avec titre, artiste, année et pochette intégrés. |
 | 🔄 **Mes appareils** | Jumelage une fois par QR code, puis tout se synchronise par le Wi-Fi de la maison : playlists, favoris, historique, corrections **fusionnés** (rien n'est remplacé) et morceaux téléchargés échangés. Détails : [SYNCHRO.md](https://github.com/TmzVQS/MeloDyx/blob/main/docs/SYNCHRO.md). |
+| 🩺 **Santé** | Une page qui dit d'un coup d'œil si la bibliothèque va bien : doublons, fichiers manquants ou abîmés, titres bloqués, téléchargements en boucle, appareils en retard, disque de musique ; un bouton pour chaque problème, et le journal des morceaux reçus, envoyés ou refusés. Rien n'est supprimé sans un clic. |
 | 📶 **Internet ou Wi-Fi** | Télécharger les titres manquants par internet, seulement depuis mes appareils par le Wi-Fi, ou les deux. |
 | 🔁 **Conversion automatique** | Un appareil qui ne lit pas l'Opus (iPhone) reçoit les morceaux convertis en M4A (AAC 192 kbit/s, infos et pochette gardées). |
 | 💼 **Sauvegardes** | Une sauvegarde d'un appareil se restaure sur un autre ; « Fusionner » réunit les deux. |

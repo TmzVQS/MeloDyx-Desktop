@@ -153,6 +153,8 @@ pub struct Core {
     pub maj: Mutex<crate::maj::Etat>,
     /// Version de yt-dlp affichée : (date du fichier lue, version, lecture en cours).
     ytdlp_version: Mutex<(Option<std::time::SystemTime>, String, bool)>,
+    /// Page « Santé ».
+    pub health: crate::sante::Health,
 }
 
 impl Core {
@@ -170,7 +172,9 @@ impl Core {
         settings.music_dir = Some(music.clone());
         crate::library::clean_hidden(&music);
         let lib = Library::open(data_dir.join("donnees"), music);
+        let health = crate::sante::Health::open(&data_dir);
         let core = Arc::new(Core {
+            health,
             tools: Tools::new(data_dir.join("outils")), lib: Mutex::new(lib), settings: Mutex::new(settings), downloads: Downloads::new(),
             tools_status: Mutex::new(String::new()), pairing_key: Mutex::new(None), just_paired: Mutex::new(None), peer_states: Mutex::new(Default::default()),
             log: Mutex::new(vec![]), toast: Mutex::new(None), port: Mutex::new(0), ctx: Mutex::new(None), syncing: Mutex::new(false),
@@ -212,7 +216,9 @@ impl Core {
     /// Le problème général, et les titres que cet ordinateur n'arrive pas à télécharger (« echecs »).
     pub fn alert(&self) -> serde_json::Value {
         let mut a = self.problem();
-        let echecs: Vec<_> = self.downloads.failed().into_iter().map(|(id, raison)| serde_json::json!({ "id": id, "raison": raison })).collect();
+        // « Ne plus demander » : le téléphone qui attend ce titre doit savoir qu'il ne viendra pas
+        let refus = self.health.refused().into_iter().map(|s| (s.id, "Mis de côté sur l'ordinateur (« Ne plus demander »)".to_string()));
+        let echecs: Vec<_> = self.downloads.failed().into_iter().chain(refus).take(200).map(|(id, raison)| serde_json::json!({ "id": id, "raison": raison })).collect();
         if !echecs.is_empty() { a["echecs"] = echecs.into() }
         a
     }
@@ -302,6 +308,13 @@ impl Core {
                         // Un seul morceau rangé à la fois, avec ceux que les téléphones envoient
                         let _one = c2.receiving.lock().unwrap();
                         let mut lib = c2.lib.lock().unwrap();
+                        // Copie neuve d'un fichier abîmé (page Santé) : elle prend sa place
+                        if lib.has(&song.id) && c2.health.replace.lock().unwrap().contains(&song.id) {
+                            lib.replace_file(&song.id, &t, &tmp).map_err(|e| format!("Fichier abîmé non remplacé : {e}"))?;
+                            c2.health.replace.lock().unwrap().remove(&song.id);
+                            Downloads::note_done(&c2.done_file(), &song.id, now_ms());
+                            return Ok(())
+                        }
                         let new = lib.store(t.clone(), &tmp).map_err(|e| format!("Fichier non enregistré : {e}"))?;
                         if new { lib.relink_local_copies(&song.id) }
                         // Le même son est déjà là sous un autre lien : la playlist pointe dessus, sinon le titre resterait
@@ -353,6 +366,7 @@ impl Core {
             }
             std::thread::sleep(Duration::from_secs(6 * 3600));
         });
+        self.start_health();
         // Synchronisation régulière (toutes les 5 minutes) et sauvegarde du jour
         let c = self.clone();
         std::thread::spawn(move || loop {
@@ -432,6 +446,7 @@ impl Core {
 
     pub fn forget_peer(&self, id: &str) {
         self.settings.lock().unwrap().peers.retain(|p| p.id != id);
+        self.health.forget_device(id);
         self.save_settings();
     }
 
@@ -505,6 +520,7 @@ impl Core {
         let id = p.id.clone();
         let progress = move |m: String| { c.peer_states.lock().unwrap().insert(id.clone(), PeerState::Syncing(m)); c.repaint(); };
         let before = self.empreinte();
+        let started = now_ms();
         let r = sync::sync(&host, p, &["m4a", "mp4", "aac", "mp3", "opus", "ogg", "webm", "flac", "wav"], &progress);
         let state = match r {
             Ok(rep) => {
@@ -521,8 +537,15 @@ impl Core {
                 if self.settings.lock().unwrap().source != "wifi" { self.download_missing_from_playlists(); }
                 PeerState::Ok(now_ms())
             }
-            Err(e) => PeerState::Failed(e.to_string()),
+            Err(e) => {
+                // Appareil simplement absent : rien à noter. Coupé en plein échange, ou refusé : dans le journal
+                if !matches!(e, sync::SyncError::Unreachable) { self.health.failed(&p.id, &p.name, &e.to_string(), now_ms()) }
+                else if self.health.moved_since(&p.id, started) { self.health.failed(&p.id, &p.name, "Connexion coupée en route, la suite au prochain échange", now_ms()) }
+                PeerState::Failed(e.to_string())
+            }
         };
+        self.health.flush();
+        self.refresh_health_soon();
         self.peer_states.lock().unwrap().insert(p.id.clone(), state);
         self.repaint();
     }
@@ -541,11 +564,12 @@ impl Core {
         self.downloads.enqueue(self.without_runaways(songs), None, &have)
     }
 
-    fn done_file(&self) -> PathBuf { self.data_dir.join("telecharges-24h.json") }
+    pub(crate) fn done_file(&self) -> PathBuf { self.data_dir.join("telecharges-24h.json") }
 
-    /// Demandes automatiques : sans les titres déjà téléchargés 2 fois en 24 h (voir [`Downloads::runaway`]).
+    /// Demandes automatiques : sans ceux mis dans « Ne plus demander », ni les titres déjà téléchargés 2 fois en 24 h (voir [`Downloads::runaway`]).
     fn without_runaways(&self, mut songs: Vec<Song>) -> Vec<Song> {
         let (file, now) = (self.done_file(), now_ms());
+        songs.retain(|s| !self.health.is_refused(&s.id));
         songs.retain(|s| {
             let stop = Downloads::runaway(&file, &s.id, now);
             static SAID: Mutex<Option<HashSet<String>>> = Mutex::new(None);
@@ -559,6 +583,7 @@ impl Core {
 
     /// Titres à télécharger (pour cette playlist) ; ceux déjà là, même sous un autre identifiant, sont laissés de côté.
     pub fn enqueue_for(&self, songs: Vec<Song>, playlist: Option<String>) -> usize {
+        self.health.allow(&songs.iter().map(|s| s.id.clone()).collect());
         let (songs, have) = { let lib = self.lib.lock().unwrap(); (lib.missing_any(&songs), lib.ids()) };
         let n = self.downloads.enqueue(songs, playlist, &have);
         self.repaint();
@@ -799,6 +824,18 @@ impl SyncHost for HostRef {
         self.0.enqueue(self.0.without_runaways(songs));
     }
     fn log(&self, line: String) { self.0.note(line) }
+    fn moved(&self, peer: &str, m: sync::Moved) {
+        let name = self.0.settings.lock().unwrap().peers.iter().find(|p| p.id == peer).map(|p| p.name.clone()).unwrap_or_else(|| "Un appareil".into());
+        let title = |id: &str| self.0.lib.lock().unwrap().display_of(id).map(|t| t.title).unwrap_or_else(|| id.to_string());
+        let (h, now) = (&self.0.health, now_ms());
+        match m {
+            sync::Moved::Received(t) => h.received(peer, &name, t, now),
+            sync::Moved::Sent(id) => h.sent(peer, &name, id, &title(id), now),
+            sync::Moved::NotReceived(t, why) => h.refuse(peer, &name, t, why, now),
+            sync::Moved::NotSent(id, why) => h.refuse(peer, &name, &title(id), why, now),
+        }
+    }
+    fn compared(&self, peer: &str, theirs: &[TrackInfo], wants: Option<&HashSet<String>>, at: i64) { self.0.health.compared(peer, theirs, wants, at) }
     fn alert(&self) -> serde_json::Value { self.0.alert() }
     fn port(&self) -> u16 { *self.0.port.lock().unwrap() }
     fn seen(&self, id: &str, ip: Option<String>, port: Option<u16>) {

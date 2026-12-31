@@ -20,7 +20,7 @@ pub enum Page {
     /// Page « En lecture » : grande pochette et commandes à gauche ; à suivre, paroles ou similaires à droite.
     NowPlaying,
     Home, Search, Songs, Albums, Artists, Playlists, Playlist(String), Album(String), Artist(String), OnlinePlaylist(String),
-    Browse(String, Option<String>, String), LocalAlbum(String), LocalArtist(String), Downloads, Devices, Settings, Recap, Trash, Duplicates,
+    Browse(String, Option<String>, String), LocalAlbum(String), LocalArtist(String), Downloads, Devices, Settings, Recap, Trash, Duplicates, Health,
 }
 
 /// Résultats chargés en arrière-plan.
@@ -83,6 +83,8 @@ pub struct App {
     recap_cache: Option<((u64, usize, i64), services::Recap)>,
     dups: Option<Vec<Vec<crate::model::LocalTrack>>>,
     /// Copies en trop, comptées à part pour la barre latérale (version de la bibliothèque comptée, nombre).
+    /// Dernier recalcul demandé par la page « Santé ».
+    health_at: Option<std::time::Instant>,
     dup_count: Arc<std::sync::Mutex<(u64, usize)>>,
     dup_busy: Arc<std::sync::atomic::AtomicBool>,
     status: String,
@@ -222,7 +224,7 @@ impl App {
             covers: crate::covers::Covers::new(&cc.egui_ctx), now_tab: 0, now_color: None, confirm: None, anchor: None, sugg_due: None, sugg_seq: Default::default(), query: String::new(),
             submitted: String::new(), filter: youtube::Filter::Songs, lib_filter: String::new(), side: Side::None, pending_load: None,
             pairing: None, pair_input: String::new(), import_link: String::new(), import_text: String::new(), import_name: String::new(),
-            new_name: String::new(), rename: None, rename_focused: false, recap_period: 1, recap_cache: None, dups: None, dup_count: Default::default(), dup_busy: Default::default(), status: String::new(), selected: HashSet::new(), edit: None,
+            new_name: String::new(), rename: None, rename_focused: false, recap_period: 1, recap_cache: None, dups: None, health_at: None, dup_count: Default::default(), dup_busy: Default::default(), status: String::new(), selected: HashSet::new(), edit: None,
             media: Default::default(), sort: (SortBy::Added, false), settings_tab: 0, robot_video: String::new(), robot_browser: String::new(), show_shortcuts: false, outputs: vec![], outputs_rx: None, outputs_loaded: false, title_shown: String::new(),
             focus_search: false, settings_dirty: false, maj_check: Default::default(), views: Default::default(), content_rect: egui::Rect::NOTHING, artist_sel: None, lyrics_follow: (String::new(), None), lyrics_user_at: None,
         };
@@ -1752,6 +1754,147 @@ impl App {
         }
     }
 
+    /// État de la bibliothèque, une ligne par vérification, et le journal des échanges.
+    fn page_health(&mut self, ui: &mut Ui) {
+        use crate::sante::{Kind, Level};
+        const SHOWN: usize = 30;
+        theme::page_title(ui, "Santé", "");
+        let extra = self.extra_copies();
+        let s = self.core.health.summary.lock().unwrap().clone();
+        // Tenu à jour tant que la page est ouverte
+        if self.health_at.is_none_or(|t| t.elapsed().as_secs() >= 5) || (s.version != self.lib_version() && self.health_at.is_some_and(|t| t.elapsed().as_secs() >= 1)) {
+            self.health_at = Some(std::time::Instant::now());
+            self.core.refresh_health_soon();
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(5));
+        if !s.ready { ui.label(RichText::new("Vérification…").color(theme::weak(ui))); return }
+        let lines = self.core.health_lines(extra);
+        let bad = lines.iter().filter(|l| l.level == Level::Warn).count();
+        let green = Color32::from_rgb(52, 168, 83);
+        let color = |l: Level, ui: &Ui| match l { Level::Good => green, Level::Info => theme::weak(ui), Level::Warn => ui.visuals().warn_fg_color };
+        let (icon, tint, big, small) = if bad == 0 { (ic::CHECK_CIRCLE, green, "Tout est en ordre".to_string(), "Rien à faire pour le moment.") }
+            else { (ic::WARNING, ui.visuals().warn_fg_color, plural(bad, "point").to_string() + " à regarder", "Rien n'est supprimé ni changé tant que tu ne cliques pas.") };
+        egui::Frame::new().fill(tint.gamma_multiply(0.14)).corner_radius(12).inner_margin(14).show(ui, |ui| {
+            ui.set_width(ui.available_width().min(760.0));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon).size(30.0).color(tint));
+                ui.vertical(|ui| { ui.label(theme::semibold(big).size(15.0)); ui.label(RichText::new(small).size(12.0).color(theme::weak(ui))); });
+            });
+        });
+
+        let running = self.core.health.running.lock().unwrap().is_some();
+        let failed: Vec<Song> = self.core.downloads.snapshot().into_iter().filter(|j| matches!(j.state, crate::downloads::JobState::Failed(_))).map(|j| j.song).collect();
+        theme::group(ui, "Vérifications", |g| {
+            for l in &lines {
+                let tint = color(l.level, g.ui());
+                let icon = match l.level { Level::Good => ic::CHECK_CIRCLE, Level::Info => ic::INFO, Level::Warn => ic::WARNING };
+                g.line(icon, tint, &l.title, &l.detail, |ui| match l.kind {
+                    Kind::Duplicates => if extra > 0 && theme::secondary(ui, "", "Voir et choisir").clicked() { self.dups = None; self.go(Page::Duplicates) },
+                    Kind::Missing => if l.level == Level::Warn && s.missing.iter().any(|x| x.youtube_id().is_some()) && theme::secondary(ui, ic::DOWNLOAD_SIMPLE, "Retélécharger").clicked() {
+                        let n = self.core.enqueue(s.missing.clone());
+                        self.core.say(if n == 0 { "Déjà demandé".to_string() } else { format!("{} à télécharger", plural(n, "titre")) });
+                        self.health_at = None;
+                    },
+                    Kind::Damaged => if running { if theme::tool(ui, "", "Arrêter").clicked() { self.core.health.stop.store(true, std::sync::atomic::Ordering::SeqCst) } }
+                        else if s.folder && s.tracks > 0 && s.checked_full < s.tracks && theme::tool(ui, "", "Vérifier à fond").on_hover_text(format!("Lit chaque morceau en entier : environ {} min. Tu peux continuer à écouter, et arrêter quand tu veux.", ((s.tracks - s.checked_full) / 100).max(1))).clicked() {
+                            let c = self.core.clone();
+                            std::thread::spawn(move || c.check_files(true));
+                        },
+                    Kind::Blocked => if self.core.downloads.blocked().is_some() { if theme::secondary(ui, "", "Voir").clicked() { self.go(Page::Downloads) } }
+                        else if !failed.is_empty() && theme::secondary(ui, ic::ARROWS_CLOCKWISE, "Réessayer").clicked() { self.core.downloads.retry_failed(); self.health_at = None },
+                    Kind::Loops => if l.level == Level::Warn && theme::tool(ui, "", "Compris").clicked() { let c = self.core.clone(); std::thread::spawn(move || c.loops_seen()); },
+                    Kind::Device(i) => if let Some(p) = s.devices.get(i).and_then(|d| self.core.settings.lock().unwrap().peers.iter().find(|p| p.id == d.id).cloned()) {
+                        let busy = matches!(self.core.peer_states.lock().unwrap().get(&p.id), Some(PeerState::Syncing(_)));
+                        if !busy && theme::tool(ui, ic::ARROWS_CLOCKWISE, "Synchroniser").clicked() { let c = self.core.clone(); std::thread::spawn(move || c.sync_with(&p)); }
+                    },
+                    Kind::Disk => {}
+                });
+            }
+        });
+
+        if !s.damaged.is_empty() {
+            theme::group(ui, "Fichiers abîmés", |g| {
+                for (t, why) in s.damaged.iter().take(SHOWN) {
+                    g.line("", Color32::TRANSPARENT, &format!("{} — {}", t.title, t.artist), &capital(why), |ui| {
+                        if theme::tool(ui, "", "C'est normal").on_hover_text("Ne plus signaler ce fichier").clicked() { let (c, n) = (self.core.clone(), t.file_name.clone()); std::thread::spawn(move || c.accept_file(&n)); }
+                        if t.song().youtube_id().is_none() {
+                            if theme::tool(ui, "", "Montrer").clicked() { let p = self.core.lib.lock().unwrap().path_of(t); reveal(&p) }
+                        } else if self.core.downloads.is_queued(&t.id) { ui.label(RichText::new("Copie neuve demandée").size(12.0).color(theme::weak(ui))); }
+                        else if theme::secondary(ui, ic::DOWNLOAD_SIMPLE, "Retélécharger").clicked() { self.core.repair(std::slice::from_ref(&t.id)); }
+                    });
+                }
+                if s.damaged.len() > SHOWN { g.row(&format!("… et {} de plus", s.damaged.len() - SHOWN), "", |_| {}) }
+            });
+            theme::footnote(ui, "Le fichier actuel reste en place jusqu'à ce que la copie neuve soit arrivée.");
+        }
+        if !s.missing.is_empty() && !s.wifi_only {
+            theme::group(ui, "Fichiers manquants", |g| {
+                for x in s.missing.iter().take(SHOWN) {
+                    let help = if x.youtube_id().is_some() { "" } else { "Ajouté à la main : pas de lien pour le retélécharger" };
+                    g.line("", Color32::TRANSPARENT, &format!("{} — {}", x.title, x.artist), help, |ui| {
+                        if theme::tool(ui, "", "Oublier").on_hover_text("Ne plus le signaler ni le redemander").clicked() { let (c, x) = (self.core.clone(), x.clone()); std::thread::spawn(move || c.forget_lost(&[x])); }
+                        if x.youtube_id().is_some() && theme::secondary(ui, ic::DOWNLOAD_SIMPLE, "Retélécharger").clicked() { self.core.enqueue(vec![x.clone()]); self.health_at = None }
+                    });
+                }
+                if s.missing.len() > SHOWN { g.row(&format!("… et {} de plus", s.missing.len() - SHOWN), "", |_| {}) }
+            });
+        }
+        if !failed.is_empty() {
+            let why: HashMap<String, String> = self.core.downloads.failed().into_iter().collect();
+            theme::group(ui, "Titres bloqués", |g| {
+                for x in failed.iter().take(SHOWN) {
+                    g.line("", Color32::TRANSPARENT, &format!("{} — {}", x.title, x.artist), &why.get(&x.id).map(|e| friendly(e)).unwrap_or_default(), |ui| {
+                        if theme::tool(ui, "", "Ne plus demander").clicked() { let (c, x) = (self.core.clone(), x.clone()); std::thread::spawn(move || c.never_ask(vec![x])); }
+                        if theme::secondary(ui, ic::ARROWS_CLOCKWISE, "Réessayer").clicked() { self.core.downloads.retry(&x.id); self.health_at = None }
+                    });
+                }
+                if failed.len() > SHOWN { g.row(&format!("… et {} de plus", failed.len() - SHOWN), "", |_| {}) }
+            });
+        }
+        let refused = self.core.health.refused();
+        if !refused.is_empty() {
+            ui.add_space(10.0);
+            egui::CollapsingHeader::new(RichText::new(format!("Mis de côté ({})", refused.len())).color(theme::weak(ui))).id_salt("mis-de-cote").show(ui, |ui| {
+                theme::group(ui, "", |g| for x in &refused {
+                    g.line("", Color32::TRANSPARENT, &format!("{} — {}", x.title, x.artist), "", |ui| if theme::tool(ui, "", "Redemander").clicked() {
+                        if self.core.enqueue(vec![x.clone()]) > 0 { self.core.say("Titre à télécharger") }
+                        self.health_at = None;
+                    });
+                });
+            });
+        }
+
+        let journal = self.core.health.journal();
+        theme::group(ui, "Journal des échanges", |g| {
+            if journal.is_empty() { g.full(|ui| { ui.label(RichText::new("Les morceaux reçus, envoyés ou refusés entre tes appareils s'afficheront ici.").color(theme::weak(ui))); }) }
+            for (i, e) in journal.iter().enumerate() {
+                g.full(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(theme::semibold(&e.name));
+                        let when = chrono::DateTime::from_timestamp_millis(e.at).map(|t| t.with_timezone(&chrono::Local).format("%d/%m à %H:%M").to_string()).unwrap_or_default();
+                        ui.label(RichText::new(when).size(11.0).color(theme::weak(ui)));
+                    });
+                    let mut parts = vec![];
+                    if e.received > 0 { parts.push(format!("{} reçu{}", plural(e.received, "morceau"), if e.received > 1 { "s" } else { "" })) }
+                    if e.sent > 0 { parts.push(format!("{} envoyé{}", plural(e.sent, "morceau"), if e.sent > 1 { "s" } else { "" })) }
+                    if !e.refused.is_empty() { parts.push(format!("{} refusé{}", plural(e.refused.len(), "morceau"), if e.refused.len() > 1 { "s" } else { "" })) }
+                    if !parts.is_empty() {
+                        egui::CollapsingHeader::new(RichText::new(parts.join(", ")).size(12.5)).id_salt(("echange", i, e.peer.as_str())).show(ui, |ui| {
+                            let mut list = |head: &str, titles: &[String], n: usize| if n > 0 {
+                                let more = if n > titles.len() { format!(", et {} de plus", n - titles.len()) } else { String::new() };
+                                ui.label(RichText::new(format!("{head} : {}{more}", titles.join(", "))).size(12.0).color(theme::weak(ui)));
+                            };
+                            list("Arrivés ici", &e.received_titles, e.received);
+                            list("Partis", &e.sent_titles, e.sent);
+                            for (t, why) in &e.refused { ui.label(RichText::new(format!("Refusé : « {t} », {why}")).size(12.0).color(ui.visuals().warn_fg_color)); }
+                        });
+                    }
+                    if !e.error.is_empty() { ui.label(RichText::new(&e.error).size(12.0).color(ui.visuals().warn_fg_color)); }
+                });
+            }
+        });
+    }
+
     fn page_trash(&mut self, ui: &mut Ui) {
         theme::page_title(ui, "Supprimées récemment", "");
         let trash = self.core.lib.lock().unwrap().trash.clone();
@@ -3017,6 +3160,9 @@ impl App {
                     let extra = self.extra_copies();
                     if self.page != Page::Duplicates { self.dups = None }
                     nav(ui, self, Page::Duplicates, ic::COPY, "Doublons", (extra > 0).then(|| extra.to_string()));
+                    // Pastille : ce qui demande un geste, sauf les doublons qui ont déjà la leur juste au-dessus
+                    let n = self.core.health_lines(0).iter().filter(|l| l.level == crate::sante::Level::Warn).count();
+                    nav(ui, self, Page::Health, ic::HEARTBEAT, "Santé", (n > 0).then(|| n.to_string()));
                     theme::sidebar_header(ui, "Playlists");
                     nav(ui, self, Page::Playlists, ic::DOTS_NINE, "Toutes les playlists", None);
                     for (id, name, smart, fav, first) in lists.iter() {
@@ -3083,6 +3229,7 @@ impl App {
                     Page::Recap => self.page_recap(ui),
                     Page::Trash => self.page_trash(ui),
                     Page::Duplicates => self.page_duplicates(ui),
+                    Page::Health => self.page_health(ui),
                 }
                 // Place pour le mini-lecteur qui flotte au-dessus du contenu
                 ui.add_space(96.0);
@@ -3284,10 +3431,9 @@ fn plural(n: usize, word: &str) -> String {
     if n <= 1 { format!("{n} {word}") } else if word.ends_with("eau") { format!("{n} {word}x") } else { format!("{n} {word}s") }
 }
 
-fn ago(ms: i64) -> String {
-    let s = (now_ms() - ms) / 1000;
-    if s < 90 { "à l'instant".into() } else if s < 3600 { format!("il y a {} min", s / 60) } else if s < 86_400 { format!("il y a {} h", s / 3600) } else { format!("il y a {} j", s / 86_400) }
-}
+use crate::sante::ago;
+
+fn capital(s: &str) -> String { let mut c = s.chars(); c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default() }
 
 /// Navigateurs dont yt-dlp sait lire les cookies (identifiant yt-dlp, nom), ceux installés d'abord sur Mac.
 fn cookie_browsers() -> Vec<(&'static str, &'static str)> {
