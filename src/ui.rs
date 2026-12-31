@@ -1746,8 +1746,8 @@ impl App {
             });
         }
         if let Some((keep, others)) = action {
-            let n = self.core.lib.lock().unwrap().keep_only(&keep, &others);
-            self.core.say(match n { 0 => NO_FOLDER.to_string(), 1 => "Copie en double supprimée".into(), n => format!("{n} copies en double supprimées") });
+            let (n, folder) = { let mut l = self.core.lib.lock().unwrap(); (l.keep_only(&keep, &others), l.music_dir.is_dir()) };
+            self.core.say(match n { 0 if folder => COPIES_CHANGED.to_string(), 0 => NO_FOLDER.to_string(), 1 => "Copie en double supprimée".into(), n => format!("{n} copies en double supprimées") });
             self.dups = None;
         }
     }
@@ -3186,7 +3186,7 @@ impl App {
             Act::ClearHour => { let n = lib.clear_history(now_ms() - 3_600_000); format!("{n} écoute(s) effacée(s)") }
             Act::KeepBest => {
                 let all: Vec<_> = self.dups.take().unwrap_or_default().iter().map(|g| (g[0].id.clone(), g[1..].iter().map(|t| t.id.clone()).collect::<Vec<_>>())).collect();
-                match lib.keep_all(&all) { 0 => NO_FOLDER.into(), n => format!("{n} fichier{} en double supprimé{}", if n > 1 { "s" } else { "" }, if n > 1 { "s" } else { "" }) }
+                match lib.keep_all(&all) { 0 if lib.music_dir.is_dir() => COPIES_CHANGED.into(), 0 => NO_FOLDER.into(), n => format!("{n} fichier{} en double supprimé{}", if n > 1 { "s" } else { "" }, if n > 1 { "s" } else { "" }) }
             }
         };
         drop(lib);
@@ -3277,6 +3277,7 @@ fn duree_longue(sec: i64) -> String {
     if h >= 48 { format!("{} j {} h", h / 24, h % 24) } else if h > 0 { format!("{h} h {m:02} min") } else { format!("{m} min") }
 }
 
+const COPIES_CHANGED: &str = "Rien supprimé : ces copies ont changé entre-temps, la liste vient d'être refaite";
 const NO_FOLDER: &str = "Rien supprimé : le dossier de musique est introuvable ou protégé (disque débranché ?)";
 
 fn plural(n: usize, word: &str) -> String {

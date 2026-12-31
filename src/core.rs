@@ -504,6 +504,7 @@ impl Core {
         let c = self.clone();
         let id = p.id.clone();
         let progress = move |m: String| { c.peer_states.lock().unwrap().insert(id.clone(), PeerState::Syncing(m)); c.repaint(); };
+        let before = self.empreinte();
         let r = sync::sync(&host, p, &["m4a", "mp4", "aac", "mp3", "opus", "ogg", "webm", "flac", "wav"], &progress);
         let state = match r {
             Ok(rep) => {
@@ -512,8 +513,10 @@ impl Core {
                 if let Some(x) = s.peers.iter_mut().find(|x| x.id == p.id) { x.last_sync = Some(now_ms()) }
                 drop(s);
                 self.save_settings();
+                // Quelque chose a changé ici pendant l'échange (reçu de l'appareil, ou titre ajouté à cet instant, qui n'est
+                // pas parti) : pas marqué « à jour », un dernier échange suit. Avant, cet ajout attendait jusqu'à une heure
                 let e = self.empreinte();
-                empreintes().lock().unwrap().insert(p.id.clone(), e);
+                if e == before { empreintes().lock().unwrap().insert(p.id.clone(), e); } else { empreintes().lock().unwrap().remove(&p.id); }
                 // Ce qui manque encore dans les playlists à télécharger : par internet si c'est permis
                 if self.settings.lock().unwrap().source != "wifi" { self.download_missing_from_playlists(); }
                 PeerState::Ok(now_ms())
