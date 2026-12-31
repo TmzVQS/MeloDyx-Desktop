@@ -3076,6 +3076,8 @@ impl eframe::App for App {
         self.drive_media(ctx, hwnd);
         self.drive_player();
         if self.player.playing || self.player.loading { ctx.request_repaint_after(std::time::Duration::from_millis(250)) }
+        // Fermer la sortie audio après une longue pause, même si la fenêtre ne bouge plus
+        else if let Some(t) = self.player.rest() { ctx.request_repaint_after(t + std::time::Duration::from_millis(100)) }
     }
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.ui_app(ui, frame)

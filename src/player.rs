@@ -67,6 +67,9 @@ pub const EQ_FREQS: [f32; 10] = [32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0
 pub struct Player {
     _sink: Option<rodio::MixerDeviceSink>,
     voices: Vec<rodio::Player>,
+    /// Sortie audio fermée après une longue pause (voir [`Player::rest`]), rouverte à la lecture.
+    asleep: bool,
+    idle_since: Option<Instant>,
     active: usize,
     pub queue: Vec<QueueItem>,
     pub index: usize,
@@ -126,7 +129,7 @@ impl Player {
             None => vec![],
         };
         let mut p = Player {
-            _sink: sink, voices, active: 0, queue: vec![], index: 0, playing: false, loading: false, duration: 0.0, error: None,
+            _sink: sink, voices, asleep: false, idle_since: None, active: 0, queue: vec![], index: 0, playing: false, loading: false, duration: 0.0, error: None,
             shuffle: false, repeat: Repeat::Off, speed: 1.0, crossfade: 0.0, sleep_at: None, sleep_end_of_track: false,
             effects: Arc::new(Mutex::new(Effects::default())), original: None, loaded: 0, fading: None, gain: 1.0, volume: 1.0, muted: false, output: output.to_string(), listened: 0.0, last_pos: 0.0,
             counted: false, resumed: false, next_key: 1, saved_pos: 0.0, save_path, last_save: Instant::now(), listen_to_record: None, ended: false,
@@ -301,11 +304,36 @@ impl Player {
         self.save();
     }
 
+    /// En pause depuis deux minutes : la sortie audio est fermée. Laissée ouverte, elle joue du silence sans fin, ce qui
+    /// occupe un peu le processeur et empêche l'ordinateur de se mettre en veille. Renvoie le temps restant avant ce moment
+    /// (None : rien à fermer).
+    pub fn rest(&mut self) -> Option<Duration> {
+        const AFTER: Duration = Duration::from_secs(120);
+        if self.playing || self.loading || self._sink.is_none() { self.idle_since = None; return None }
+        let left = AFTER.saturating_sub(self.idle_since.get_or_insert_with(Instant::now).elapsed());
+        if !left.is_zero() { return Some(left) }
+        self.close_output();
+        None
+    }
+
+    fn close_output(&mut self) {
+        // Fini : la reprise repart du début ; en pause : de là où on en était, sans recompter l'écoute
+        if !self.needs_load() { self.saved_pos = self.position(); self.resumed = self.counted }
+        for v in &self.voices { v.stop() }
+        self.voices.clear();
+        self._sink = None;
+        self.active = 0;
+        self.fading = None;
+        self.asleep = true;
+        self.idle_since = None;
+    }
+
     pub fn no_output(&self) -> bool { self.voices.is_empty() }
 
     pub fn needs_load(&self) -> bool { self.voices.get(self.active).is_none_or(|v| v.empty()) }
 
     pub fn seek(&mut self, t: f64) {
+        if self.asleep { self.saved_pos = t.clamp(0.0, (self.duration - 0.3).max(0.0)); return }
         if let Some(v) = self.voices.get(self.active) {
             let _ = v.try_seek(Duration::from_secs_f64(t.clamp(0.0, (self.duration - 0.3).max(0.0))));
             let t = t.clamp(0.0, (self.duration - 0.3).max(0.0));
@@ -333,7 +361,7 @@ impl Player {
 
     /// Avance ou recule de `delta` secondes.
     pub fn seek_by(&mut self, delta: f64) {
-        if self.needs_load() { return }
+        if self.needs_load() && !self.asleep { return }
         let t = (self.position() + delta).max(0.0);
         if t >= self.duration - 0.5 && delta > 0.0 { return }
         self.seek(t)
@@ -351,6 +379,8 @@ impl Player {
             Some(s) => vec![rodio::Player::connect_new(s.mixer()), rodio::Player::connect_new(s.mixer())],
             None => vec![],
         };
+        self.asleep = false;
+        self.idle_since = None;
         self.active = 0;
         self.fading = None;
         self.playing = false;
@@ -676,5 +706,46 @@ mod tests {
         p.voices[p.active].set_volume(0.0);
         p.pause();
         assert_eq!(p.voices[p.active].volume(), p.level());
+    }
+
+    /// Vraie sortie audio (cargo test --lib longue_pause -- --ignored).
+    #[test]
+    #[ignore]
+    fn longue_pause_ferme_la_sortie() {
+        let d = tempfile::tempdir().unwrap();
+        let son = d.path().join("s.wav");
+        let n: u32 = 44100 * 2 * 60;
+        let mut w: Vec<u8> = vec![];
+        w.extend(b"RIFF"); w.extend((36 + n).to_le_bytes()); w.extend(b"WAVEfmt "); w.extend(16u32.to_le_bytes()); w.extend(1u16.to_le_bytes()); w.extend(1u16.to_le_bytes());
+        w.extend(44100u32.to_le_bytes()); w.extend(88200u32.to_le_bytes()); w.extend(2u16.to_le_bytes()); w.extend(16u16.to_le_bytes()); w.extend(b"data"); w.extend(n.to_le_bytes());
+        w.extend(vec![0u8; n as usize]);
+        std::fs::write(&son, w).unwrap();
+        let mut p = Player::new(d.path().join("file.json"));
+        p.set_volume(0.0);
+        p.set_queue(vec![Song { dur: 60, ..chanson(0) }], 0, false);
+        p.load(0, &son, 0.0, 20.0, true);
+        p.idle_since = Instant::now().checked_sub(Duration::from_secs(500));
+        assert!(p.rest().is_none() && p._sink.is_some(), "jamais pendant la lecture");
+        std::thread::sleep(Duration::from_millis(500));
+        p.counted = true;
+        p.pause();
+        assert!(p.rest().is_some_and(|t| t.as_secs() >= 118) && p._sink.is_some(), "pas tout de suite");
+        p.idle_since = Instant::now().checked_sub(Duration::from_secs(121));
+        assert!(p.rest().is_none() && p._sink.is_none() && p.asleep);
+        assert!(p.position() >= 20.0 && p.needs_load() && !p.playing);
+        assert!(p.tick().is_none() && p.rest().is_none());
+        // Avancer pendant ce temps, puis reprendre comme l'appli : même endroit, une seule écoute comptée
+        p.seek_by(10.0);
+        let at = p.restore_position();
+        assert!((30.0..32.0).contains(&at), "{at}");
+        p.load(0, &son, 0.0, at, true);
+        assert!(p.playing && !p.asleep && p.error.is_none() && p.counted && !p.voices[p.active].is_paused());
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(p.position() > at && p.volume == 0.0);
+        // Changer de sortie pendant le repos
+        p.pause();
+        p.close_output();
+        let (pos, playing) = p.set_output("");
+        assert!(pos > at && !playing && !p.asleep && p._sink.is_some());
     }
 }
