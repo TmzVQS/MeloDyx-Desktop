@@ -466,6 +466,20 @@ pub fn norm(s: &str) -> String {
     words(&out)
 }
 
+/// Texte tapé dans un champ de recherche. Au contraire de [`norm`], tout compte, parenthèses comprises : « oblivion »
+/// trouve « Harvest Dawn (Oblivion) ». Chaque mot tapé doit se trouver dans l'un des textes, dans n'importe quel ordre.
+pub struct Search(Vec<String>);
+
+impl Search {
+    pub fn new(query: &str) -> Search { Search(words(&fold(query)).split_whitespace().map(str::to_string).collect()) }
+
+    pub fn matches(&self, fields: &[&str]) -> bool {
+        if self.0.is_empty() { return true }
+        let hay = words(&fold(&fields.join(" ")));
+        self.0.iter().all(|w| hay.contains(w.as_str()))
+    }
+}
+
 /// Mots qui désignent un autre enregistrement (« (Instrumental) », « (Live) », « (Japanese Version) »…).
 const VERSION_WORDS: [&str; 32] = [
     "live", "concert", "unplugged", "instrumental", "karaoke", "remix", "rmx", "acoustic", "acoustique",

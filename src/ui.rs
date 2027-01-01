@@ -1250,9 +1250,9 @@ impl App {
     fn lib_version(&self) -> u64 { self.core.lib.lock().unwrap().version }
 
     fn filtered_tracks(&self) -> Vec<LocalTrack> {
-        let f = norm(&self.lib_filter);
+        let f = Search::new(&self.lib_filter);
         self.core.lib.lock().unwrap().display_tracks().into_iter()
-            .filter(|t| f.is_empty() || norm(&t.title).contains(&f) || norm(&t.artist).contains(&f) || norm(&t.album).contains(&f)).collect()
+            .filter(|t| f.matches(&[&t.title, &t.artist, &t.album])).collect()
     }
 
     fn sorted_tracks(&self) -> Vec<LocalTrack> {
